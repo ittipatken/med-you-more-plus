@@ -1,29 +1,48 @@
 {
   "manifest_version": 3,
   "name": "MedYouMore+",
-  "version": "1.0",
-  "description": "A browser extension designed to extend the functionality of the MedUMore platform",
-  "permissions": [
-    "activeTab",
-    "scripting"
-  ],
+  "version": "1.1",
+  "description": "Background tab playback, Vimeo frame-to-PDF capture, tracker blocker, and VTT transcript exporter for MedUMORE.",
+  "permissions": ["activeTab", "scripting", "declarativeNetRequest"],
   "host_permissions": [
+    "https://medumore.org/*",
     "https://*.medumore.org/*",
     "https://*.vimeo.com/*"
   ],
   "action": {
-    "default_popup": "index.html"
+    "default_popup": "index.html",
+    "default_title": "MedYouMore+"
+  },
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "bloat_blocker",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
   },
   "content_scripts": [
     {
       "matches": [
+        "https://medumore.org/*",
         "https://*.medumore.org/*",
-        "https://*.vimeo.com/*"
+        "https://player.vimeo.com/*"
+      ],
+      "js": ["keepalive.js"],
+      "world": "MAIN",
+      "all_frames": true,
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://medumore.org/*",
+        "https://*.medumore.org/*",
+        "https://player.vimeo.com/*"
       ],
       "js": ["content.js"],
-      "run_at": "document_start",
       "all_frames": true,
-      "world": "MAIN"
+      "run_at": "document_idle"
     }
   ]
 }

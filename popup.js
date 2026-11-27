@@ -1,122 +1,102 @@
 (async () => {
-  const heading = document.querySelector('h1');
+  const status =
+    document.getElementById('status') ||
+    document.querySelector('h1') ||
+    document.body.appendChild(document.createElement('div'));
 
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-
-    // 1. Only allow download when the current tab URL contains "ep="
-    if (!tab?.url || !tab.url.includes('ep=')) {
-      heading.textContent = 'Blocked: URL must contain "ep="';
+    if (!tab?.id || !tab.url?.includes('medumore.org')) {
+      status.textContent = 'Open a MedUMORE course video first.';
       return;
     }
 
-    const urlObj = new URL(tab.url);
-    const epNumber = urlObj.searchParams.get('ep') || 'unknown';
-    heading.textContent = `Scanning ep=${epNumber} for Vimeo...`;
-
-    // 2. Dynamically scan all frames (main page + Vimeo iframe) for the Vimeo & VTT links
     const results = await chrome.scripting.executeScript({
       target: { tabId: tab.id, allFrames: true },
       func: () => {
-        let vimeoPageUrl = null;
-        const iframe = document.querySelector('iframe[src*="vimeo.com"]');
-        if (iframe) vimeoPageUrl = iframe.src;
-        if (location.hostname.includes('vimeo.com')) vimeoPageUrl = location.href;
-
-        // Method A: Find active <track> element in DOM
-        const track = document.querySelector(
-          '.vp-telecine track[kind="subtitles"], video track[src*=".vtt"], track[src]'
-        );
-        if (track && track.src) {
-          return {
-            vttUrl: track.src,
-            id: track.id || 'captions',
-            srclang: track.srclang || 'subtitles',
-            vimeoUrl: vimeoPageUrl
-          };
+        if (window === window.top) {
+          const epParam = new URLSearchParams(location.search).get('ep');
+          const activeNum = document
+            .querySelector('[class*="multiVisualLearning_active"] [class*="multiVisualLearning_lessonNumber"]')
+            ?.textContent?.replace(/\D+/g, '');
+          return { ep: epParam || activeNum || '1' };
         }
 
-        // Method B: Check network resource logs for any loaded .vtt URL
-        const resources = performance.getEntriesByType('resource');
-        const vttEntry = resources.find(
-          r => r.name.includes('captions.vimeo.com') || r.name.includes('.vtt')
-        );
-        if (vttEntry) {
-          return {
-            vttUrl: vttEntry.name,
-            id: 'vimeo-track',
-            srclang: 'subtitles',
-            vimeoUrl: vimeoPageUrl
-          };
+        if (!location.hostname.includes('vimeo.com')) return null;
+
+        // 1. Active <track> element
+        const track = document.querySelector('track[kind="subtitles"][src], track[src*=".vtt"], track[src]');
+        if (track?.src) {
+          return { vttUrl: track.src, id: track.id || 'cc', srclang: track.srclang || 'sub', vimeo: true };
         }
 
-        // Method C: Extract VTT URL from Vimeo's embedded JSON config (works even if CC is off)
-        const scripts = Array.from(document.querySelectorAll('script'));
-        for (const s of scripts) {
-          const text = s.textContent || '';
-          if (text.includes('"text_tracks"')) {
-            const match = text.match(/"text_tracks"\s*:\s*(\[\{.*?\}\])/);
-            if (match) {
-              try {
-                const tracks = JSON.parse(match[1]);
-                if (tracks.length > 0 && tracks[0].url) {
-                  const fullUrl = new URL(tracks[0].url, location.origin).href;
-                  return {
-                    vttUrl: fullUrl,
-                    id: `track-${tracks[0].id || 'vimeo'}`,
-                    srclang: tracks[0].lang || 'subtitles',
-                    vimeoUrl: vimeoPageUrl
-                  };
-                }
-              } catch (e) {}
-            }
+        // 2. Performance resource entries
+        const res = performance.getEntriesByType('resource').find(
+          (r) => r.name.includes('captions.vimeo.com') || r.name.includes('.vtt')
+        );
+        if (res) {
+          return { vttUrl: res.name, id: 'vimeo', srclang: 'sub', vimeo: true };
+        }
+
+        // 3. Embedded Vimeo config JSON
+        for (const s of document.scripts) {
+          const txt = s.textContent || '';
+          if (!txt.includes('"text_tracks"')) continue;
+          const m = txt.match(/"text_tracks"\s*:\s*(\[[^\]]*\])/);
+          if (m) {
+            try {
+              const t = JSON.parse(m[1])[0];
+              if (t?.url) {
+                return {
+                  vttUrl: new URL(t.url, location.origin).href,
+                  id: `track-${t.id || 'vimeo'}`,
+                  srclang: t.lang || 'sub',
+                  vimeo: true
+                };
+              }
+            } catch {}
           }
         }
 
-        return vimeoPageUrl ? { vttUrl: null, vimeoUrl: vimeoPageUrl } : null;
+        return { vttUrl: null, vimeo: true };
       }
     });
 
-    // Find the frame that returned a valid VTT caption URL
-    const foundTrack = results.find(r => r.result?.vttUrl)?.result;
-    const foundVimeo = results.find(r => r.result?.vimeoUrl)?.result;
+    const epNumber = results.find((r) => r.result?.ep)?.result.ep || '1';
+    const foundTrack = results.find((r) => r.result?.vttUrl)?.result;
+    const hasVimeo = results.some((r) => r.result?.vimeo);
 
     if (!foundTrack) {
-      heading.textContent = foundVimeo
-        ? 'Vimeo player found, but no captions loaded yet. Click Play/CC on the video first.'
-        : 'No Vimeo video found on this page.';
+      status.textContent = hasVimeo
+        ? 'No captions loaded yet — click Play or CC on the video first.'
+        : 'No Vimeo lecture found on this page.';
       return;
     }
 
-    // 3. Fetch the dynamically discovered .vtt URL
-    heading.textContent = 'Fetching captions...';
-    const response = await fetch(foundTrack.vttUrl);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const vttText = await response.text();
+    status.textContent = `Fetching ep${epNumber} captions...`;
+    const res = await fetch(foundTrack.vttUrl);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const vtt = await res.text();
 
-    // 4. Clean VTT timestamps into readable text
-    const plainText = vttText
+    const plainText = vtt
       .replace(/^WEBVTT.*$/gm, '')
       .replace(/^\d+$/gm, '')
-      .replace(/^\d{2}:\d{2}:\d{2}\.\d{3}\s+-->\s+\d{2}:\d{2}:\d{2}\.\d{3}.*$/gm, '')
-      .replace(/^\d{2}:\d{2}\.\d{3}\s+-->\s+\d{2}:\d{2}\.\d{3}.*$/gm, '')
+      .replace(/^(?:\d{2}:)?\d{2}:\d{2}\.\d{3}\s+-->\s+(?:\d{2}:)?\d{2}:\d{2}\.\d{3}.*$/gm, '')
       .replace(/<[^>]+>/g, '')
       .split(/\r?\n/)
-      .map(line => line.trim())
+      .map((l) => l.trim())
       .filter(Boolean)
       .join('\n');
 
-    // 5. Save to .txt file
-    const blob = new Blob([plainText], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
+    const url = URL.createObjectURL(new Blob([plainText], { type: 'text/plain;charset=utf-8' }));
     const a = document.createElement('a');
     a.href = url;
     a.download = `ep${epNumber}_${foundTrack.id}_${foundTrack.srclang}.txt`;
     a.click();
     URL.revokeObjectURL(url);
 
-    heading.textContent = `Saved ep=${epNumber} to TXT!`;
+    status.textContent = `Saved ep${epNumber} transcript!`;
   } catch (err) {
-    heading.textContent = 'Error: ' + err.message;
+    status.textContent = `Error: ${err?.message || err}`;
   }
 })();
