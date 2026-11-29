@@ -6,12 +6,10 @@
 
   const formatThaiTranscript = (text) =>
     text
-      // Join Thai characters separated by spaces or a single wrapped newline
       .replace(
         /([\u0E00-\u0E7F])(?:[^\S\r\n]+|[^\S\r\n]*\r?\n[^\S\r\n]*)(?=[\u0E00-\u0E7F])/g,
         '$1'
       )
-      // Normalize repeated horizontal spaces and trim line endings
       .replace(/[^\S\r\n]{2,}/g, ' ')
       .replace(/[^\S\r\n]+$/gm, '')
       .trim();
@@ -27,11 +25,12 @@
       target: { tabId: tab.id, allFrames: true },
       func: () => {
         if (window === window.top) {
-          const epParam = new URLSearchParams(location.search).get('ep');
-          const activeNum = document
-            .querySelector('[class*="multiVisualLearning_active"] [class*="multiVisualLearning_lessonNumber"]')
-            ?.textContent?.replace(/\D+/g, '');
-          return { ep: epParam || activeNum || '1' };
+          return {
+            ep:
+              parseInt(new URLSearchParams(location.search).get('ep'), 10) + 1 ||
+              document.querySelector('[class*="multiVisualLearning_active"] [class*="multiVisualLearning_lessonNumber"]')?.textContent.replace(/\D+/g, '') ||
+              '1'
+          };
         }
 
         if (!location.hostname.includes('vimeo.com')) return null;

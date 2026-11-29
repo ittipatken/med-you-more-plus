@@ -165,12 +165,10 @@
     });
   };
 
-  const getEpisodeTag = () => {
-    const q = new URLSearchParams(location.search).get('ep');
-    if (q) return q;
-    const num = document.querySelector('[class*="multiVisualLearning_active"] [class*="multiVisualLearning_lessonNumber"]');
-    return num ? num.textContent.replace(/\D+/g, '') || 'video' : 'video';
-  };
+  const getEpisodeTag = () =>
+    parseInt(new URLSearchParams(location.search).get('ep'), 10) + 1 ||
+    document.querySelector('[class*="multiVisualLearning_active"] [class*="multiVisualLearning_lessonNumber"]')?.textContent.replace(/\D+/g, '') ||
+    'video';
 
   const buildPdfFromJpegs = (frames) => {
     const enc = new TextEncoder();
@@ -276,7 +274,6 @@
 
     document.body.appendChild(panel);
 
-    // Restore last dragged position if saved
     try {
       const saved = JSON.parse(localStorage.getItem(POS_KEY) || 'null');
       if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
@@ -284,7 +281,6 @@
       }
     } catch {}
 
-    // Pointer-capture drag logic (works smoothly over Vimeo iframes)
     let drag = null;
 
     const endDrag = (e) => {
@@ -391,7 +387,6 @@
     ui.list.replaceChildren(frag);
     ui.list.scrollLeft = ui.list.scrollWidth;
 
-    // Keep dock inside viewport if expanding the tray pushes it past the bottom edge
     if (ui.panel.style.left && ui.panel.style.top) {
       const r = ui.panel.getBoundingClientRect();
       clampAndMove(ui.panel, r.left, r.top);
