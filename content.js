@@ -153,8 +153,9 @@
   }
 
   // =========================================================================
-  // TOP WINDOW (medumore.org): Default UI + Bottom-Right PDF Capture Dock
+  // TOP WINDOW (medumore.org): Draggable PDF Capture Dock
   // =========================================================================
+  const POS_KEY = 'medumore-dock-pos';
   const capturedFrames = [];
   let ui = null;
 
@@ -241,26 +242,100 @@
     ui.status.textContent = `Saved ep${ep}_screenshots.pdf!`;
   };
 
+  const clampAndMove = (panel, x, y) => {
+    const pad = 8;
+    const maxX = Math.max(pad, window.innerWidth - panel.offsetWidth - pad);
+    const maxY = Math.max(pad, window.innerHeight - panel.offsetHeight - pad);
+    const left = Math.min(Math.max(pad, x), maxX);
+    const top = Math.min(Math.max(pad, y), maxY);
+    panel.style.left = `${left}px`;
+    panel.style.top = `${top}px`;
+    panel.style.right = 'auto';
+    panel.style.bottom = 'auto';
+    return { x: Math.round(left), y: Math.round(top) };
+  };
+
   const ensureUI = () => {
     if (ui || !document.body) return;
 
     const panel = document.createElement('div');
     panel.id = 'medumore-vimeo-pdf-dock';
     panel.style.cssText =
-      'position:fixed;bottom:20px;right:20px;width:350px;background:#1e1e1e;color:#fff;border-radius:12px;box-shadow:0 8px 28px rgba(0,0,0,0.55);font-family:system-ui,-apple-system,sans-serif;z-index:2147483647;padding:12px;display:flex;flex-direction:column;gap:10px;border:1px solid #3a3a3a;';
+      'position:fixed;bottom:20px;right:20px;width:350px;background:#1e1e1e;color:#fff;border-radius:12px;box-shadow:0 8px 28px rgba(0,0,0,0.55);font-family:system-ui,-apple-system,sans-serif;z-index:2147483647;padding:12px;display:flex;flex-direction:column;gap:10px;border:1px solid #3a3a3a;user-select:none;touch-action:none;cursor:grab;';
 
     panel.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+        <span style="color:#777;font-size:13px;line-height:1;" title="Drag to move">⋮⋮</span>
         <strong id="mym-count" style="font-size:13px;flex:1;">Captured Frames (0)</strong>
         <button id="mym-cap" style="background:#2d7dd2;color:#fff;border:none;padding:6px 10px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;">+ Capture (Shift+S)</button>
         <button id="mym-pdf" style="background:#648d2f;color:#fff;border:none;padding:6px 12px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;opacity:0.5;">Save to PDF</button>
       </div>
       <div id="mym-status" style="font-size:11px;color:#bbb;">Press Shift+S (or click + Capture) to grab frame, X to remove</div>
-      <div id="mym-list" style="display:none;gap:8px;overflow-x:auto;padding-bottom:4px;"></div>
+      <div id="mym-list" style="display:none;gap:8px;overflow-x:auto;padding-bottom:4px;cursor:default;"></div>
     `;
 
     document.body.appendChild(panel);
+
+    // Restore last dragged position if saved
+    try {
+      const saved = JSON.parse(localStorage.getItem(POS_KEY) || 'null');
+      if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+        clampAndMove(panel, saved.x, saved.y);
+      }
+    } catch {}
+
+    // Pointer-capture drag logic (works smoothly over Vimeo iframes)
+    let drag = null;
+
+    const endDrag = (e) => {
+      if (!drag) return;
+      if (e && panel.hasPointerCapture?.(e.pointerId)) {
+        panel.releasePointerCapture(e.pointerId);
+      }
+      panel.style.cursor = 'grab';
+      document.querySelectorAll('iframe').forEach((f) => {
+        if (f.dataset.mymPrevPe !== undefined) {
+          f.style.pointerEvents = f.dataset.mymPrevPe;
+          delete f.dataset.mymPrevPe;
+        }
+      });
+      try {
+        const r = panel.getBoundingClientRect();
+        localStorage.setItem(POS_KEY, JSON.stringify({ x: Math.round(r.left), y: Math.round(r.top) }));
+      } catch {}
+      drag = null;
+    };
+
+    panel.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || e.target.closest('button, #mym-list')) return;
+      e.preventDefault();
+      const r = panel.getBoundingClientRect();
+      drag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
+      panel.style.cursor = 'grabbing';
+      panel.setPointerCapture?.(e.pointerId);
+      document.querySelectorAll('iframe').forEach((f) => {
+        f.dataset.mymPrevPe = f.style.pointerEvents;
+        f.style.pointerEvents = 'none';
+      });
+    });
+
+    panel.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      clampAndMove(panel, e.clientX - drag.dx, e.clientY - drag.dy);
+    });
+
+    panel.addEventListener('pointerup', endDrag);
+    panel.addEventListener('pointercancel', endDrag);
+
+    window.addEventListener('resize', () => {
+      if (panel.style.left && panel.style.top) {
+        const r = panel.getBoundingClientRect();
+        clampAndMove(panel, r.left, r.top);
+      }
+    });
+
     ui = {
+      panel,
       count: panel.querySelector('#mym-count'),
       pdf: panel.querySelector('#mym-pdf'),
       status: panel.querySelector('#mym-status'),
@@ -315,6 +390,12 @@
 
     ui.list.replaceChildren(frag);
     ui.list.scrollLeft = ui.list.scrollWidth;
+
+    // Keep dock inside viewport if expanding the tray pushes it past the bottom edge
+    if (ui.panel.style.left && ui.panel.style.top) {
+      const r = ui.panel.getBoundingClientRect();
+      clampAndMove(ui.panel, r.left, r.top);
+    }
   };
 
   window.addEventListener('keydown', (e) => {
