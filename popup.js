@@ -4,6 +4,18 @@
     document.querySelector('h1') ||
     document.body.appendChild(document.createElement('div'));
 
+  const formatThaiTranscript = (text) =>
+    text
+      // Join Thai characters separated by spaces or a single wrapped newline
+      .replace(
+        /([\u0E00-\u0E7F])(?:[^\S\r\n]+|[^\S\r\n]*\r?\n[^\S\r\n]*)(?=[\u0E00-\u0E7F])/g,
+        '$1'
+      )
+      // Normalize repeated horizontal spaces and trim line endings
+      .replace(/[^\S\r\n]{2,}/g, ' ')
+      .replace(/[^\S\r\n]+$/gm, '')
+      .trim();
+
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id || !tab.url?.includes('medumore.org')) {
@@ -78,7 +90,7 @@
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const vtt = await res.text();
 
-    const plainText = vtt
+    const rawText = vtt
       .replace(/^WEBVTT.*$/gm, '')
       .replace(/^\d+$/gm, '')
       .replace(/^(?:\d{2}:)?\d{2}:\d{2}\.\d{3}\s+-->\s+(?:\d{2}:)?\d{2}:\d{2}\.\d{3}.*$/gm, '')
@@ -87,6 +99,8 @@
       .map((l) => l.trim())
       .filter(Boolean)
       .join('\n');
+
+    const plainText = formatThaiTranscript(rawText);
 
     const url = URL.createObjectURL(new Blob([plainText], { type: 'text/plain;charset=utf-8' }));
     const a = document.createElement('a');
