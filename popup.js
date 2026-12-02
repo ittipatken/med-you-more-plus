@@ -14,6 +14,13 @@
       .replace(/[^\S\r\n]+$/gm, '')
       .trim();
 
+  const sanitizeFilename = (name) =>
+    name
+      .replace(/[\\/:*?"<>|\u0000-\u001F]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .replace(/[. ]+$/, '')
+      .trim();
+
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id || !tab.url?.includes('medumore.org')) {
@@ -25,11 +32,18 @@
       target: { tabId: tab.id, allFrames: true },
       func: () => {
         if (window === window.top) {
+          const title =
+            document.querySelector('h2[class*="multiVisualLearning_contentTitle"]')?.textContent?.trim() ||
+            document.querySelector('[class*="multiVisualLearning_active"] [class*="multiVisualLearning_lessonTitle"]')?.textContent?.trim() ||
+            document.querySelector('h2')?.textContent?.trim() ||
+            '';
+
           return {
             ep:
               parseInt(new URLSearchParams(location.search).get('ep'), 10) + 1 ||
               document.querySelector('[class*="multiVisualLearning_active"] [class*="multiVisualLearning_lessonNumber"]')?.textContent.replace(/\D+/g, '') ||
-              '1'
+              '1',
+            title
           };
         }
 
@@ -73,7 +87,8 @@
       }
     });
 
-    const epNumber = results.find((r) => r.result?.ep)?.result.ep || '1';
+    const topInfo = results.find((r) => r.result && 'ep' in r.result)?.result || {};
+    const epNumber = topInfo.ep || '1';
     const foundTrack = results.find((r) => r.result?.vttUrl)?.result;
     const hasVimeo = results.some((r) => r.result?.vimeo);
 
@@ -84,7 +99,11 @@
       return;
     }
 
-    status.textContent = `Fetching ep${epNumber} captions...`;
+    const baseName =
+      sanitizeFilename(topInfo.title || '') ||
+      `ep${epNumber}_${foundTrack.id}_${foundTrack.srclang}`;
+
+    status.textContent = `Fetching "${baseName}" captions...`;
     const res = await fetch(foundTrack.vttUrl);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const vtt = await res.text();
@@ -104,11 +123,11 @@
     const url = URL.createObjectURL(new Blob([plainText], { type: 'text/plain;charset=utf-8' }));
     const a = document.createElement('a');
     a.href = url;
-    a.download = `ep${epNumber}_${foundTrack.id}_${foundTrack.srclang}.txt`;
+    a.download = `${baseName}.txt`;
     a.click();
     URL.revokeObjectURL(url);
 
-    status.textContent = `Saved ep${epNumber} transcript!`;
+    status.textContent = `Saved ${baseName}.txt!`;
   } catch (err) {
     status.textContent = `Error: ${err?.message || err}`;
   }
