@@ -16,7 +16,7 @@
   const SPEED_STEPS = [1, 2, 3, 4];
 
   const getSensThresholds = (pct) => {
-    const p = SENS_STEPS.includes(pct) ? pct : 8;
+    const p = SENS_STEPS.includes(pct) ? pct : 12;
     const changeRatio = p / 100;
     return {
       pct: p,
