@@ -611,10 +611,24 @@
     renderTray(`Auto threshold: ${getSensThresholds(autoSens).label}`);
   };
 
-  const getEpisodeTag = () =>
-    parseInt(new URLSearchParams(location.search).get('ep'), 10) + 1 ||
-    document.querySelector('[class*="multiVisualLearning_active"] [class*="multiVisualLearning_lessonNumber"]')?.textContent.replace(/\D+/g, '') ||
-    'video';
+  const getPdfFilename = () => {
+    const active = document.querySelector('[class*="multiVisualLearning_active"]');
+    const numText = active?.querySelector('[class*="multiVisualLearning_lessonNumber"]')?.textContent || '';
+    const epFromDom = numText.replace(/\D+/g, '');
+    const epParam = new URLSearchParams(location.search).get('ep');
+    const epFromUrl = epParam !== null && /^\d+$/.test(epParam) ? String(parseInt(epParam, 10) + 1) : '';
+    const ep = epFromDom || epFromUrl;
+
+    const rawTitle = active?.querySelector('[class*="multiVisualLearning_lessonTitle"]')?.textContent || '';
+    const safeTitle = rawTitle
+      .replace(/[\\/:*?"<>|\x00-\x1f]+/g, '-')
+      .replace(/\s+/g, ' ')
+      .replace(/[. ]+$/g, '')
+      .trim();
+    if (safeTitle) return `${safeTitle}.pdf`;
+    if (ep) return `EP${ep}_screenshots.pdf`;
+    return 'video_screenshots.pdf';
+  };
 
   const buildPdfFromJpegs = (frames) => {
     const enc = new TextEncoder();
@@ -676,14 +690,14 @@
       return;
     }
     ui.status.textContent = 'Building PDF...';
-    const ep = getEpisodeTag();
+    const filename = getPdfFilename();
     const url = origCreateObjectURL.call(URL, buildPdfFromJpegs(capturedFrames));
     const a = document.createElement('a');
     a.href = url;
-    a.download = `ep${ep}_screenshots.pdf`;
+    a.download = filename;
     origAnchorClick.call(a);
     URL.revokeObjectURL(url);
-    const msg = `Saved ep${ep}_screenshots.pdf!`;
+    const msg = `Saved ${filename}!`;
     ui.status.textContent = msg;
     broadcastState(msg);
   };
