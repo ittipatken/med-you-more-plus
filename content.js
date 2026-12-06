@@ -13,7 +13,7 @@
   };
 
   const SENS_STEPS = [3, 5, 8, 12, 16, 25];
-  const SPEED_STEPS = [1, 2, 3, 4];
+  const SPEED_STEPS = [1, 2, 3, 4, 6, 8, 16];
 
   const getSensThresholds = (pct) => {
     const p = SENS_STEPS.includes(pct) ? pct : 12;
