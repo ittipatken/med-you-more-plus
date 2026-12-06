@@ -45,7 +45,7 @@
 
     // Auto-capture state
     let autoEnabled = false;
-    let autoSens = 8;
+    let autoSens = 12;
     let autoTimer = null;
     let lastCapturedLuma = null;
     let prevSampleLuma = null;
