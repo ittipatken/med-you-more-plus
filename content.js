@@ -51,6 +51,8 @@
     let prevSampleLuma = null;
     let pendingSince = 0;
     let lastAutoCapAt = 0;
+    let autoHoldUntil = 0;
+    let lastVideoSrc = '';
 
     const SAMPLE_W = 80;
     const SAMPLE_H = 45;
@@ -112,7 +114,27 @@
 
     document.addEventListener('ratechange', enforceSpeedOnEvent, true);
     document.addEventListener('play', enforceSpeedOnEvent, true);
-    document.addEventListener('loadedmetadata', enforceSpeedOnEvent, true);
+    document.addEventListener('loadedmetadata', (e) => {
+      enforceSpeedOnEvent(e);
+      const v = e.target;
+      if (v?.tagName !== 'VIDEO') return;
+      const src = v.currentSrc || v.src || '';
+      if (src && lastVideoSrc && src !== lastVideoSrc) {
+        window.top.postMessage({ type: 'VIMEO_VIDEO_CHANGED' }, '*');
+      }
+      if (src) lastVideoSrc = src;
+      lastCapturedLuma = null;
+      prevSampleLuma = null;
+      pendingSince = 0;
+      autoHoldUntil = 0;
+      window.top.postMessage({ type: 'REQUEST_VIMEO_STATE_SYNC' }, '*');
+    }, true);
+
+    document.addEventListener('ended', (e) => {
+      if (e.target?.tagName === 'VIDEO') {
+        window.top.postMessage({ type: 'VIMEO_VIDEO_ENDED' }, '*');
+      }
+    }, true);
 
     const getAutoTimings = () => {
       const spd = Math.max(1, playbackSpeed);
@@ -310,7 +332,7 @@
     };
 
     const checkSlideChange = () => {
-      if (!autoEnabled) return;
+      if (!autoEnabled || performance.now() < autoHoldUntil) return;
       const v = getActiveVideo();
       if (!v || !v.videoWidth || v.paused || v.ended || v.readyState < 2) return;
 
@@ -381,7 +403,7 @@
         pendingSince = 0;
         prevSampleLuma = null;
         const v = getActiveVideo();
-        if (v?.videoWidth && v.readyState >= 2) {
+        if (v?.videoWidth && v.readyState >= 2 && !v.ended && performance.now() >= autoHoldUntil) {
           try {
             const curr = sampleVideoLuma(v);
             const preset = getSensThresholds(autoSens);
@@ -619,7 +641,11 @@
         triggerCapture();
       } else if (d.type === 'VIMEO_FRAMES_CLEARED') {
         lastCapturedLuma = null;
+        prevSampleLuma = null;
         pendingSince = 0;
+        if (Number.isFinite(d.pauseAutoMs) && d.pauseAutoMs > 0) {
+          autoHoldUntil = performance.now() + d.pauseAutoMs;
+        }
         updateFsHud([], d.toast);
       } else if (d.type === 'VIMEO_STATE_SYNC') {
         if (Number.isFinite(d.playbackSpeed)) {
@@ -656,6 +682,10 @@
       }
     }, true);
 
+    // Sync state immediately when a new Vimeo iframe loads
+    window.top.postMessage({ type: 'REQUEST_VIMEO_STATE_SYNC' }, '*');
+    setTimeout(() => window.top.postMessage({ type: 'REQUEST_VIMEO_STATE_SYNC' }, '*'), 600);
+
     return;
   }
 
@@ -663,11 +693,39 @@
   // TOP WINDOW (medumore.org): Draggable PDF Capture Dock
   // =========================================================================
   const POS_KEY = 'medumore-dock-pos';
+  const AUTO_STATE_KEY = 'medumore-auto-state';
   const capturedFrames = [];
   let autoEnabled = false;
   let autoSens = 12;
   let playbackSpeed = 1;
   let ui = null;
+
+  // Track active video & batch filename for auto-download across course videos
+  let batchFilename = '';
+  let lastLessonKey = '';
+  let lastVimeoId = '';
+  let lastIframeEl = null;
+
+  const loadAutoState = () => {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(AUTO_STATE_KEY) || 'null');
+      if (!saved) return;
+      if (typeof saved.autoEnabled === 'boolean') autoEnabled = saved.autoEnabled;
+      if (SENS_STEPS.includes(saved.autoSens)) autoSens = saved.autoSens;
+      if (SPEED_STEPS.includes(saved.playbackSpeed)) playbackSpeed = saved.playbackSpeed;
+    } catch {}
+  };
+
+  const saveAutoState = () => {
+    try {
+      sessionStorage.setItem(
+        AUTO_STATE_KEY,
+        JSON.stringify({ autoEnabled, autoSens, playbackSpeed })
+      );
+    } catch {}
+  };
+
+  loadAutoState();
 
   const postToVimeoFrames = (payload) => {
     document.querySelectorAll('iframe[src*="vimeo.com"]').forEach((f) => {
@@ -693,47 +751,7 @@
     });
   };
 
-  const clearAllFrames = () => {
-    if (!capturedFrames.length) {
-      renderTray('No frames to clear');
-      return;
-    }
-    let text;
-    if (confirm("Clear all captured frames?") == true) {
-      text = "Confirmed";
-      const count = capturedFrames.length;
-      capturedFrames.length = 0;
-      const msg = `Cleared ${count} frame${count === 1 ? '' : 's'} (${text})`;
-      renderTray(msg);
-      postToVimeoFrames({ type: 'VIMEO_FRAMES_CLEARED', toast: msg });
-    } else {
-      text = "Canceled";
-      renderTray(text);
-    }
-  };
-
-  const toggleAuto = () => {
-    autoEnabled = !autoEnabled;
-    const msg = autoEnabled
-      ? `Auto-capture ON (${getSensThresholds(autoSens).label} change threshold)`
-      : 'Auto-capture OFF';
-    renderTray(msg);
-  };
-
-  const cycleAutoSens = () => {
-    const idx = SENS_STEPS.indexOf(autoSens);
-    autoSens = SENS_STEPS[(idx + 1) % SENS_STEPS.length];
-    renderTray(`Auto threshold: ${getSensThresholds(autoSens).label}`);
-  };
-
-  const cycleSpeed = () => {
-    const idx = SPEED_STEPS.indexOf(playbackSpeed);
-    playbackSpeed = SPEED_STEPS[(idx + 1) % SPEED_STEPS.length];
-    const extra = playbackSpeed >= 3 ? ' (muted)' : '';
-    renderTray(`Playback speed: ${playbackSpeed}x${extra}`);
-  };
-
-  const getPdfFilename = () => {
+  const getVideoMeta = () => {
     const active = document.querySelector('[class*="multiVisualLearning_active"]');
     const numText = active?.querySelector('[class*="multiVisualLearning_lessonNumber"]')?.textContent || '';
     const epFromDom = numText.replace(/\D+/g, '');
@@ -748,9 +766,60 @@
       .replace(/[. ]+$/g, '')
       .trim();
 
-    if (safeTitle) return `${safeTitle}.pdf`;
-    if (ep) return `ep${ep}_screenshots.pdf`;
-    return 'video_screenshots.pdf';
+    const iframe = document.querySelector('iframe[src*="vimeo.com"]');
+    const iframeSrc = iframe?.getAttribute('src') || '';
+    const vimeoId = iframeSrc.match(/vimeo\.com\/video\/(\d+)/)?.[1] || iframeSrc;
+
+    let filename = 'video_screenshots.pdf';
+    if (safeTitle) filename = `${safeTitle}.pdf`;
+    else if (ep) filename = `ep${ep}_screenshots.pdf`;
+
+    const lessonKey = ep || safeTitle ? `${ep}|${safeTitle}` : '';
+    return { lessonKey, vimeoId, filename, iframe };
+  };
+
+  const clearAllFrames = () => {
+    if (!capturedFrames.length) {
+      renderTray('No frames to clear');
+      return;
+    }
+    let text;
+    if (confirm("Clear all captured frames?") == true) {
+      text = "Confirmed";
+      const count = capturedFrames.length;
+      capturedFrames.length = 0;
+      batchFilename = '';
+      const msg = `Cleared ${count} frame${count === 1 ? '' : 's'} (${text})`;
+      renderTray(msg);
+      postToVimeoFrames({ type: 'VIMEO_FRAMES_CLEARED', toast: msg });
+    } else {
+      text = "Canceled";
+      renderTray(text);
+    }
+  };
+
+  const toggleAuto = () => {
+    autoEnabled = !autoEnabled;
+    saveAutoState();
+    const msg = autoEnabled
+      ? `Auto-capture ON (${getSensThresholds(autoSens).label} · auto-PDF per video)`
+      : 'Auto-capture OFF';
+    renderTray(msg);
+  };
+
+  const cycleAutoSens = () => {
+    const idx = SENS_STEPS.indexOf(autoSens);
+    autoSens = SENS_STEPS[(idx + 1) % SENS_STEPS.length];
+    saveAutoState();
+    renderTray(`Auto threshold: ${getSensThresholds(autoSens).label}`);
+  };
+
+  const cycleSpeed = () => {
+    const idx = SPEED_STEPS.indexOf(playbackSpeed);
+    playbackSpeed = SPEED_STEPS[(idx + 1) % SPEED_STEPS.length];
+    saveAutoState();
+    const extra = playbackSpeed >= 3 ? ' (muted)' : '';
+    renderTray(`Playback speed: ${playbackSpeed}x${extra}`);
   };
 
   const buildPdfFromJpegs = (frames) => {
@@ -807,13 +876,13 @@
     return new Blob(chunks, { type: 'application/pdf' });
   };
 
-  const downloadPdf = () => {
+  const downloadPdf = (overrideFilename) => {
     if (!capturedFrames.length) {
       renderTray('Capture at least 1 frame before saving to PDF!');
-      return;
+      return false;
     }
-    ui.status.textContent = 'Building PDF...';
-    const filename = getPdfFilename();
+    if (ui) ui.status.textContent = 'Building PDF...';
+    const filename = overrideFilename || batchFilename || getVideoMeta().filename;
     const url = origCreateObjectURL.call(URL, buildPdfFromJpegs(capturedFrames));
     const a = document.createElement('a');
     a.href = url;
@@ -821,8 +890,48 @@
     origAnchorClick.call(a);
     URL.revokeObjectURL(url);
     const msg = `Saved ${filename}!`;
-    ui.status.textContent = msg;
+    if (ui) ui.status.textContent = msg;
     broadcastState(msg);
+    return filename;
+  };
+
+  // Auto-mode: save current video's PDF, clear frames, and prepare for the next video
+  const autoSaveAndAdvance = (pauseAutoMs = 0) => {
+    if (!autoEnabled) return;
+    if (capturedFrames.length > 0) {
+      const savedName = downloadPdf(batchFilename || getVideoMeta().filename);
+      capturedFrames.length = 0;
+      batchFilename = '';
+      const msg = `Auto-saved ${savedName} · Continuing...`;
+      renderTray(msg);
+      postToVimeoFrames({ type: 'VIMEO_FRAMES_CLEARED', pauseAutoMs, toast: msg });
+    } else if (pauseAutoMs > 0) {
+      postToVimeoFrames({ type: 'VIMEO_FRAMES_CLEARED', pauseAutoMs });
+    }
+  };
+
+  const checkVideoChange = () => {
+    const meta = getVideoMeta();
+
+    if (meta.iframe && meta.iframe !== lastIframeEl) {
+      lastIframeEl = meta.iframe;
+      meta.iframe.addEventListener('load', () => {
+        broadcastState();
+      });
+    }
+
+    const lessonChanged = Boolean(lastLessonKey && meta.lessonKey && meta.lessonKey !== lastLessonKey);
+    const vimeoChanged = Boolean(lastVimeoId && meta.vimeoId && meta.vimeoId !== lastVimeoId);
+
+    if (lessonChanged || vimeoChanged) {
+      // Pause old iframe briefly if DOM lesson changed slightly before iframe src updated
+      const pauseMs = lessonChanged && !vimeoChanged ? 1500 : 0;
+      autoSaveAndAdvance(pauseMs);
+      broadcastState();
+    }
+
+    if (meta.lessonKey) lastLessonKey = meta.lessonKey;
+    if (meta.vimeoId) lastVimeoId = meta.vimeoId;
   };
 
   const clampAndMove = (panel, x, y) => {
@@ -866,7 +975,7 @@
         <button id="mym-pdf" style="background:#648d2f;color:#fff;border:none;padding:6px 10px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;opacity:0.5;">Save PDF</button>
       </div>
       <div style="display:flex;align-items:center;gap:5px;">
-        <button id="mym-auto" title="Auto-capture when slide changes (Shift+A)" style="background:#333;color:#ddd;border:1px solid #555;padding:4px 7px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;">Auto: OFF</button>
+        <button id="mym-auto" title="Auto-capture & auto-save PDF per video (Shift+A)" style="background:#333;color:#ddd;border:1px solid #555;padding:4px 7px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;">Auto: OFF</button>
         <button id="mym-sens" title="Cycle slide-change threshold (% of pixels changed)" style="background:#2a2a2a;color:#bbb;border:1px solid #444;padding:4px 7px;border-radius:6px;cursor:pointer;font-size:11px;">Sens: 12%</button>
         <button id="mym-speed" title="Cycle playback speed up to 4x (Shift+R)" style="background:#2a2a2a;color:#ddd;border:1px solid #444;padding:4px 7px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;">Speed: 1x</button>
         <span style="margin-left:auto;font-size:10px;color:#888;white-space:nowrap;">Shift+S/A/R · X</span>
@@ -950,7 +1059,7 @@
     ui.auto.onclick = toggleAuto;
     ui.sens.onclick = cycleAutoSens;
     ui.speed.onclick = cycleSpeed;
-    ui.pdf.onclick = downloadPdf;
+    ui.pdf.onclick = () => downloadPdf();
     syncDockHost();
   };
 
@@ -1003,6 +1112,7 @@
       del.style.cssText = 'position:absolute;top:2px;right:2px;width:18px;height:18px;background:rgba(220,53,69,0.9);color:#fff;border:none;border-radius:50%;cursor:pointer;font-size:12px;line-height:1;padding:0;';
       del.onclick = () => {
         capturedFrames.splice(idx, 1);
+        if (!capturedFrames.length) batchFilename = '';
         renderTray(`Removed frame #${idx + 1}`);
       };
 
@@ -1022,6 +1132,23 @@
   document.addEventListener('fullscreenchange', syncDockHost);
   document.addEventListener('webkitfullscreenchange', syncDockHost);
 
+  // Detect SPA navigation and video/iframe switches
+  const origPushState = history.pushState;
+  const origReplaceState = history.replaceState;
+  history.pushState = function (...args) {
+    const res = origPushState.apply(this, args);
+    setTimeout(checkVideoChange, 100);
+    return res;
+  };
+  history.replaceState = function (...args) {
+    const res = origReplaceState.apply(this, args);
+    setTimeout(checkVideoChange, 100);
+    return res;
+  };
+  window.addEventListener('popstate', () => setTimeout(checkVideoChange, 100));
+  window.addEventListener('hashchange', () => setTimeout(checkVideoChange, 100));
+  setInterval(checkVideoChange, 800);
+
   window.addEventListener('keydown', (e) => {
     if (isTyping(e)) return;
     if (e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && e.code === 'KeyS') {
@@ -1039,6 +1166,7 @@
     } else if (!e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && e.code === 'KeyX') {
       if (capturedFrames.length) {
         const removed = capturedFrames.pop();
+        if (!capturedFrames.length) batchFilename = '';
         renderTray(`Removed frame at ${removed.timestamp}`);
       }
     }
@@ -1048,6 +1176,13 @@
     const d = e.data;
     if (!d) return;
     if (d.type === 'VIMEO_FRAME_CAPTURED') {
+      const meta = getVideoMeta();
+      if (!batchFilename || batchFilename === 'video_screenshots.pdf') {
+        batchFilename = meta.filename;
+      }
+      if (meta.lessonKey) lastLessonKey = meta.lessonKey;
+      if (meta.vimeoId) lastVimeoId = meta.vimeoId;
+
       capturedFrames.push({
         dataUrl: d.dataUrl,
         thumbUrl: d.thumbUrl || d.dataUrl,
@@ -1057,11 +1192,17 @@
       });
       const prefix = d.source === 'auto' ? 'Auto-captured slide' : 'Captured frame';
       renderTray(`${prefix} at ${d.timestamp} (Press X to undo)`);
+    } else if (d.type === 'VIMEO_VIDEO_ENDED') {
+      autoSaveAndAdvance(0);
+    } else if (d.type === 'VIMEO_VIDEO_CHANGED') {
+      autoSaveAndAdvance(0);
+      broadcastState();
     } else if (d.type === 'CLEAR_VIMEO_FRAMES') {
       clearAllFrames();
     } else if (d.type === 'REMOVE_LAST_VIMEO_FRAME') {
       if (capturedFrames.length) {
         const removed = capturedFrames.pop();
+        if (!capturedFrames.length) batchFilename = '';
         renderTray(`Removed frame at ${removed.timestamp}`);
       } else {
         broadcastState('No frames to remove');
@@ -1073,6 +1214,7 @@
       d.index < capturedFrames.length
     ) {
       const [removed] = capturedFrames.splice(d.index, 1);
+      if (!capturedFrames.length) batchFilename = '';
       renderTray(`Removed frame #${d.index + 1} (${removed.timestamp})`);
     } else if (d.type === 'TOGGLE_VIMEO_AUTO') {
       toggleAuto();
@@ -1082,6 +1224,7 @@
       cycleSpeed();
     } else if (d.type === 'VIMEO_AUTO_ERROR') {
       autoEnabled = false;
+      saveAutoState();
       renderTray(d.message || 'Auto-capture unavailable for this video');
     } else if (d.type === 'DOWNLOAD_VIMEO_PDF') {
       downloadPdf();
@@ -1091,4 +1234,8 @@
   });
 
   ensureUI();
+  checkVideoChange();
+  if (autoEnabled || playbackSpeed > 1 || autoSens !== 12) {
+    renderTray(autoEnabled ? 'Auto-capture active (auto-PDF per video)' : undefined);
+  }
 })();
