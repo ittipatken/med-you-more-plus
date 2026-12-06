@@ -5,7 +5,7 @@ MedYouMore+ is a browser extension designed to extend the functionality of the M
 
 ## Features
 - Caption extraction
-- Screenshot video and export to PDF
+- Manually or automatically Screenshot video and export to PDF
 - Keeping video alive during unfocus
 - Block unnecessary connections
 

@@ -12,8 +12,20 @@
     return tag === 'INPUT' || tag === 'TEXTAREA' || Boolean(el?.isContentEditable);
   };
 
+  const SENS_STEPS = [3, 5, 8, 12, 16, 25];
+  const getSensThresholds = (pct) => {
+    const p = SENS_STEPS.includes(pct) ? pct : 8;
+    const changeRatio = p / 100;
+    return {
+      pct: p,
+      label: `${p}%`,
+      changeRatio,
+      settleRatio: Math.max(0.01, Math.min(0.05, changeRatio * 0.32))
+    };
+  };
+
   // =========================================================================
-  // VIMEO IFRAME: Muted-Video Tab Guard + Fast Frame Capture + Fullscreen HUD
+  // VIMEO IFRAME: Tab Guard + Frame Capture + Auto Slide Detector + FS HUD
   // =========================================================================
   if (!isTop) {
     if (!location.hostname.includes('vimeo.com')) return;
@@ -23,6 +35,22 @@
     let fsFrames = [];
     let fsCollapsed = false;
     let toastTimer = null;
+
+    // Auto-capture state
+    let autoEnabled = false;
+    let autoSens = 8;
+    let autoTimer = null;
+    let lastCapturedLuma = null;
+    let prevSampleLuma = null;
+    let pendingSince = 0;
+    let lastAutoCapAt = 0;
+
+    const SAMPLE_W = 80;
+    const SAMPLE_H = 45;
+    const sampleCanvas = document.createElement('canvas');
+    sampleCanvas.width = SAMPLE_W;
+    sampleCanvas.height = SAMPLE_H;
+    const sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
 
     // Guard against Chromium C++ media engine auto-pausing muted videos on tab hide
     document.addEventListener('visibilitychange', () => {
@@ -57,6 +85,36 @@
       return h ? `${h}:${m}:${s}` : `${m}:${s}`;
     };
 
+    const sampleVideoLuma = (v) => {
+      if (!v?.videoWidth || !sampleCtx) return null;
+      sampleCtx.drawImage(v, 0, 0, SAMPLE_W, SAMPLE_H);
+      const data = sampleCtx.getImageData(0, 0, SAMPLE_W, SAMPLE_H).data;
+      const luma = new Uint8Array(SAMPLE_W * SAMPLE_H);
+      for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
+        luma[i] = (77 * data[p] + 150 * data[p + 1] + 29 * data[p + 2]) >> 8;
+      }
+      return luma;
+    };
+
+    const isBlackFrame = (luma) => {
+      let sum = 0;
+      let bright = 0;
+      for (let i = 0; i < luma.length; i++) {
+        sum += luma[i];
+        if (luma[i] > 20) bright++;
+      }
+      return sum / luma.length < 8 && bright / luma.length < 0.01;
+    };
+
+    const calcDiffRatio = (a, b, pxDelta = 22) => {
+      if (!a || !b || a.length !== b.length) return 1;
+      let changed = 0;
+      for (let i = 0; i < a.length; i++) {
+        if (Math.abs(a[i] - b[i]) > pxDelta) changed++;
+      }
+      return changed / a.length;
+    };
+
     const makeThumb = (srcCanvas) => {
       const maxW = 208;
       const scale = Math.min(1, maxW / (srcCanvas.width || 1));
@@ -67,7 +125,7 @@
       return tc.toDataURL('image/jpeg', 0.72);
     };
 
-    const sendCanvasFrame = (canvas) => {
+    const sendCanvasFrame = (canvas, source = 'manual') => {
       window.top.postMessage(
         {
           type: 'VIMEO_FRAME_CAPTURED',
@@ -75,7 +133,8 @@
           thumbUrl: makeThumb(canvas),
           width: canvas.width || 1280,
           height: canvas.height || 720,
-          timestamp: getTimestamp()
+          timestamp: getTimestamp(),
+          source
         },
         '*'
       );
@@ -90,13 +149,13 @@
         c.width = img.naturalWidth || 1280;
         c.height = img.naturalHeight || 720;
         c.getContext('2d').drawImage(img, 0, 0);
-        sendCanvasFrame(c);
+        sendCanvasFrame(c, 'manual');
         if (typeof input !== 'string') URL.revokeObjectURL(url);
       };
       img.src = url;
     };
 
-    const captureDirect = () => {
+    const captureDirect = (source = 'manual') => {
       const v = getActiveVideo();
       if (!v?.videoWidth) return false;
       try {
@@ -104,7 +163,9 @@
         c.width = v.videoWidth;
         c.height = v.videoHeight;
         c.getContext('2d').drawImage(v, 0, 0);
-        sendCanvasFrame(c);
+        sendCanvasFrame(c, source);
+        const luma = sampleVideoLuma(v);
+        if (luma) lastCapturedLuma = luma;
         return true;
       } catch {
         return false;
@@ -131,7 +192,7 @@
     };
 
     const triggerCapture = () => {
-      if (captureDirect()) return;
+      if (captureDirect('manual')) return;
 
       const fsEl = getFullscreenEl();
       const scope = fsEl && fsEl.tagName !== 'VIDEO' ? fsEl : document;
@@ -173,20 +234,120 @@
           if (item) item.click();
           setTimeout(() => {
             if (hide) hide.textContent = '';
-            // Close leftover menu without toggling video play/pause
             if (document.querySelector('[class*="ContextMenu_module_contextMenu"]')) {
               document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
             }
             if (capturing) {
               capturing = false;
-              captureDirect();
+              captureDirect('manual');
             }
           }, 90);
         }
       }, 15);
     };
 
-    // --- Fullscreen HUD with Thumbnail Strip inside Vimeo iframe ---
+    // --- Auto Slide Change Watcher ---
+    const stopAutoWatcher = () => {
+      if (autoTimer) {
+        clearInterval(autoTimer);
+        autoTimer = null;
+      }
+      pendingSince = 0;
+      prevSampleLuma = null;
+    };
+
+    const checkSlideChange = () => {
+      if (!autoEnabled) return;
+      const v = getActiveVideo();
+      if (!v || !v.videoWidth || v.paused || v.ended || v.readyState < 2) return;
+
+      let curr;
+      try {
+        curr = sampleVideoLuma(v);
+      } catch {
+        stopAutoWatcher();
+        autoEnabled = false;
+        window.top.postMessage({
+          type: 'VIMEO_AUTO_ERROR',
+          message: 'Auto-capture blocked by video CORS restriction'
+        }, '*');
+        return;
+      }
+      if (!curr || isBlackFrame(curr)) return;
+
+      const preset = getSensThresholds(autoSens);
+      const now = performance.now();
+
+      if (!lastCapturedLuma) {
+        if (captureDirect('auto')) {
+          lastCapturedLuma = curr;
+          lastAutoCapAt = now;
+        }
+        prevSampleLuma = curr;
+        return;
+      }
+
+      const diffFromLastCap = calcDiffRatio(curr, lastCapturedLuma);
+
+      if (diffFromLastCap >= preset.changeRatio) {
+        if (!pendingSince) pendingSince = now;
+
+        const diffFromPrev = prevSampleLuma ? calcDiffRatio(curr, prevSampleLuma) : 1;
+        const settled = diffFromPrev <= preset.settleRatio;
+        const timedOut = now - pendingSince >= 2000;
+
+        if ((settled || timedOut) && now - lastAutoCapAt >= 1500) {
+          if (captureDirect('auto')) {
+            lastCapturedLuma = curr;
+            lastAutoCapAt = now;
+          }
+          pendingSince = 0;
+        }
+      } else {
+        pendingSince = 0;
+      }
+
+      prevSampleLuma = curr;
+    };
+
+    const setAutoConfig = (enabled, sens) => {
+      const wasEnabled = autoEnabled;
+      autoEnabled = Boolean(enabled);
+      if (Number.isFinite(sens) && SENS_STEPS.includes(sens)) autoSens = sens;
+
+      if (autoEnabled && !wasEnabled) {
+        pendingSince = 0;
+        prevSampleLuma = null;
+        const v = getActiveVideo();
+        if (v?.videoWidth && v.readyState >= 2) {
+          try {
+            const curr = sampleVideoLuma(v);
+            const preset = getSensThresholds(autoSens);
+            if (curr && !isBlackFrame(curr)) {
+              if (!lastCapturedLuma || calcDiffRatio(curr, lastCapturedLuma) >= preset.changeRatio) {
+                if (captureDirect('auto')) {
+                  lastCapturedLuma = curr;
+                  lastAutoCapAt = performance.now();
+                }
+              }
+              prevSampleLuma = curr;
+            }
+          } catch {
+            autoEnabled = false;
+            window.top.postMessage({
+              type: 'VIMEO_AUTO_ERROR',
+              message: 'Auto-capture blocked by video CORS restriction'
+            }, '*');
+            return;
+          }
+        }
+        if (!autoTimer) autoTimer = setInterval(checkSlideChange, 500);
+      } else if (!autoEnabled && wasEnabled) {
+        stopAutoWatcher();
+      }
+    };
+
+    // --- Fullscreen HUD with Thumbnail Strip + Auto Controls ---
     const ensureFsHud = () => {
       if (fsHud) return fsHud;
 
@@ -196,15 +357,17 @@
         'position:fixed;top:16px;right:16px;z-index:2147483647;display:flex;flex-direction:column;align-items:flex-end;gap:6px;font-family:system-ui,-apple-system,sans-serif;pointer-events:auto;transition:opacity 0.2s ease;opacity:0.45;user-select:none;';
 
       wrap.innerHTML = `
-        <div style="display:flex;flex-direction:column;gap:8px;max-width:364px;background:rgba(24,24,24,0.88);color:#fff;padding:8px 10px;border-radius:10px;border:1px solid rgba(255,255,255,0.16);box-shadow:0 6px 20px rgba(0,0,0,0.5);backdrop-filter:blur(6px);">
-          <div style="display:flex;align-items:center;gap:6px;">
+        <div style="display:flex;flex-direction:column;gap:8px;max-width:440px;background:rgba(24,24,24,0.88);color:#fff;padding:8px 10px;border-radius:10px;border:1px solid rgba(255,255,255,0.16);box-shadow:0 6px 20px rgba(0,0,0,0.5);backdrop-filter:blur(6px);">
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:nowrap;">
             <strong id="mym-fs-count" style="font-size:12px;margin-right:auto;white-space:nowrap;">Frames: 0</strong>
             <button id="mym-fs-toggle" type="button" title="Toggle thumbnails" style="display:none;background:transparent;color:#ccc;border:1px solid rgba(255,255,255,0.18);padding:2px 6px;border-radius:5px;cursor:pointer;font-size:11px;line-height:1.2;">▾</button>
-            <button id="mym-fs-cap" type="button" style="background:#2d7dd2;color:#fff;border:none;padding:4px 8px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;white-space:nowrap;">+ Capture (Shift+S)</button>
-            <button id="mym-fs-undo" type="button" style="background:#444;color:#fff;border:none;padding:4px 8px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;opacity:0.5;white-space:nowrap;">Undo (X)</button>
-            <button id="mym-fs-pdf" type="button" style="background:#648d2f;color:#fff;border:none;padding:4px 8px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;opacity:0.5;white-space:nowrap;">Save PDF</button>
+            <button id="mym-fs-auto" type="button" title="Auto-capture on slide change (Shift+A)" style="background:#3a3a3a;color:#ddd;border:1px solid rgba(255,255,255,0.16);padding:4px 7px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;white-space:nowrap;">Auto: OFF</button>
+            <button id="mym-fs-sens" type="button" title="Slide-change threshold (% of pixels changed)" style="background:transparent;color:#bbb;border:1px solid rgba(255,255,255,0.16);padding:4px 6px;border-radius:6px;cursor:pointer;font-size:10px;white-space:nowrap;">8%</button>
+            <button id="mym-fs-cap" type="button" style="background:#2d7dd2;color:#fff;border:none;padding:4px 8px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;white-space:nowrap;">+ Cap</button>
+            <button id="mym-fs-undo" type="button" style="background:#444;color:#fff;border:none;padding:4px 7px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;opacity:0.5;white-space:nowrap;">Undo</button>
+            <button id="mym-fs-pdf" type="button" style="background:#648d2f;color:#fff;border:none;padding:4px 8px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;opacity:0.5;white-space:nowrap;">PDF</button>
           </div>
-          <div id="mym-fs-list" style="display:none;gap:6px;overflow-x:auto;padding-bottom:2px;max-width:342px;"></div>
+          <div id="mym-fs-list" style="display:none;gap:6px;overflow-x:auto;padding-bottom:2px;max-width:418px;"></div>
         </div>
         <div id="mym-fs-toast" style="display:none;background:rgba(20,20,20,0.92);color:#e8f5e9;font-size:12px;padding:5px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.14);box-shadow:0 4px 12px rgba(0,0,0,0.4);"></div>
       `;
@@ -223,6 +386,8 @@
 
       const countEl = wrap.querySelector('#mym-fs-count');
       const toggleBtn = wrap.querySelector('#mym-fs-toggle');
+      const autoBtn = wrap.querySelector('#mym-fs-auto');
+      const sensBtn = wrap.querySelector('#mym-fs-sens');
       const capBtn = wrap.querySelector('#mym-fs-cap');
       const undoBtn = wrap.querySelector('#mym-fs-undo');
       const pdfBtn = wrap.querySelector('#mym-fs-pdf');
@@ -234,6 +399,18 @@
         toggleBtn.blur();
         fsCollapsed = !fsCollapsed;
         renderFsThumbnails();
+      });
+
+      autoBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        autoBtn.blur();
+        window.top.postMessage({ type: 'TOGGLE_VIMEO_AUTO' }, '*');
+      });
+
+      sensBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        sensBtn.blur();
+        window.top.postMessage({ type: 'CYCLE_VIMEO_AUTO_SENS' }, '*');
       });
 
       capBtn.addEventListener('click', (e) => {
@@ -254,7 +431,7 @@
         window.top.postMessage({ type: 'DOWNLOAD_VIMEO_PDF' }, '*');
       });
 
-      fsHud = { wrap, countEl, toggleBtn, undoBtn, pdfBtn, listEl, toastEl };
+      fsHud = { wrap, countEl, toggleBtn, autoBtn, sensBtn, undoBtn, pdfBtn, listEl, toastEl };
       return fsHud;
     };
 
@@ -314,6 +491,12 @@
       fsHud.countEl.textContent = `Frames: ${count}`;
       fsHud.undoBtn.style.opacity = count ? '1' : '0.5';
       fsHud.pdfBtn.style.opacity = count ? '1' : '0.5';
+
+      fsHud.autoBtn.textContent = autoEnabled ? 'Auto: ON' : 'Auto: OFF';
+      fsHud.autoBtn.style.background = autoEnabled ? '#d97706' : '#3a3a3a';
+      fsHud.autoBtn.style.color = '#fff';
+      fsHud.sensBtn.textContent = getSensThresholds(autoSens).label;
+
       renderFsThumbnails();
 
       if (toastMsg && getFullscreenEl()) {
@@ -352,6 +535,12 @@
       if (d.type === 'TRIGGER_VIMEO_SCREENSHOT') {
         triggerCapture();
       } else if (d.type === 'VIMEO_STATE_SYNC') {
+        if (typeof d.autoEnabled === 'boolean' || Number.isFinite(d.autoSens)) {
+          setAutoConfig(
+            typeof d.autoEnabled === 'boolean' ? d.autoEnabled : autoEnabled,
+            Number.isFinite(d.autoSens) ? d.autoSens : autoSens
+          );
+        }
         updateFsHud(d.frames, d.toast);
       }
     });
@@ -362,6 +551,10 @@
         e.preventDefault();
         e.stopImmediatePropagation();
         triggerCapture();
+      } else if (e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && e.code === 'KeyA') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        window.top.postMessage({ type: 'TOGGLE_VIMEO_AUTO' }, '*');
       } else if (!e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && e.code === 'KeyX') {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -377,6 +570,8 @@
   // =========================================================================
   const POS_KEY = 'medumore-dock-pos';
   const capturedFrames = [];
+  let autoEnabled = false;
+  let autoSens = 8;
   let ui = null;
 
   const postToVimeoFrames = (payload) => {
@@ -396,8 +591,24 @@
         thumbUrl: f.thumbUrl || f.dataUrl,
         timestamp: f.timestamp
       })),
+      autoEnabled,
+      autoSens,
       toast
     });
+  };
+
+  const toggleAuto = () => {
+    autoEnabled = !autoEnabled;
+    const msg = autoEnabled
+      ? `Auto-capture ON (${getSensThresholds(autoSens).label} change threshold)`
+      : 'Auto-capture OFF';
+    renderTray(msg);
+  };
+
+  const cycleAutoSens = () => {
+    const idx = SENS_STEPS.indexOf(autoSens);
+    autoSens = SENS_STEPS[(idx + 1) % SENS_STEPS.length];
+    renderTray(`Auto threshold: ${getSensThresholds(autoSens).label}`);
   };
 
   const getEpisodeTag = () =>
@@ -507,16 +718,21 @@
     const panel = document.createElement('div');
     panel.id = 'medumore-vimeo-pdf-dock';
     panel.style.cssText =
-      'position:fixed;bottom:20px;right:20px;width:350px;background:#1e1e1e;color:#fff;border-radius:12px;box-shadow:0 8px 28px rgba(0,0,0,0.55);font-family:system-ui,-apple-system,sans-serif;z-index:2147483647;padding:12px;display:flex;flex-direction:column;gap:10px;border:1px solid #3a3a3a;user-select:none;touch-action:none;cursor:grab;';
+      'position:fixed;bottom:20px;right:20px;width:366px;background:#1e1e1e;color:#fff;border-radius:12px;box-shadow:0 8px 28px rgba(0,0,0,0.55);font-family:system-ui,-apple-system,sans-serif;z-index:2147483647;padding:12px;display:flex;flex-direction:column;gap:8px;border:1px solid #3a3a3a;user-select:none;touch-action:none;cursor:grab;';
 
     panel.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
         <span style="color:#777;font-size:13px;line-height:1;" title="Drag to move">⋮⋮</span>
         <strong id="mym-count" style="font-size:13px;flex:1;">Captured Frames (0)</strong>
-        <button id="mym-cap" style="background:#2d7dd2;color:#fff;border:none;padding:6px 10px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;">+ Capture (Shift+S)</button>
-        <button id="mym-pdf" style="background:#648d2f;color:#fff;border:none;padding:6px 12px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;opacity:0.5;">Save to PDF</button>
+        <button id="mym-cap" style="background:#2d7dd2;color:#fff;border:none;padding:6px 9px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;">+ Capture</button>
+        <button id="mym-pdf" style="background:#648d2f;color:#fff;border:none;padding:6px 10px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;opacity:0.5;">Save PDF</button>
       </div>
-      <div id="mym-status" style="font-size:11px;color:#bbb;">Press Shift+S (or click + Capture) to grab frame, X to remove</div>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <button id="mym-auto" title="Auto-capture when slide changes (Shift+A)" style="background:#333;color:#ddd;border:1px solid #555;padding:4px 8px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;">Auto: OFF (Shift+A)</button>
+        <button id="mym-sens" title="Cycle slide-change threshold (% of pixels changed)" style="background:#2a2a2a;color:#bbb;border:1px solid #444;padding:4px 8px;border-radius:6px;cursor:pointer;font-size:11px;">Sens: 8%</button>
+        <span style="margin-left:auto;font-size:10px;color:#888;">Shift+S cap · X undo</span>
+      </div>
+      <div id="mym-status" style="font-size:11px;color:#bbb;">Turn on Auto or press Shift+S to capture frames</div>
       <div id="mym-list" style="display:none;gap:8px;overflow-x:auto;padding-bottom:4px;cursor:default;"></div>
     `;
 
@@ -581,12 +797,16 @@
     ui = {
       panel,
       count: panel.querySelector('#mym-count'),
+      auto: panel.querySelector('#mym-auto'),
+      sens: panel.querySelector('#mym-sens'),
       pdf: panel.querySelector('#mym-pdf'),
       status: panel.querySelector('#mym-status'),
       list: panel.querySelector('#mym-list')
     };
 
     panel.querySelector('#mym-cap').onclick = requestCapture;
+    ui.auto.onclick = toggleAuto;
+    ui.sens.onclick = cycleAutoSens;
     ui.pdf.onclick = downloadPdf;
     syncDockHost();
   };
@@ -598,6 +818,13 @@
     const n = capturedFrames.length;
     ui.count.textContent = `Captured Frames (${n})`;
     ui.pdf.style.opacity = n ? '1' : '0.5';
+
+    ui.auto.textContent = autoEnabled ? 'Auto: ON (Shift+A)' : 'Auto: OFF (Shift+A)';
+    ui.auto.style.background = autoEnabled ? '#d97706' : '#333';
+    ui.auto.style.color = '#fff';
+    ui.auto.style.borderColor = autoEnabled ? '#f59e0b' : '#555';
+    ui.sens.textContent = `Sens: ${getSensThresholds(autoSens).label}`;
+
     if (msg) ui.status.textContent = msg;
     broadcastState(msg);
 
@@ -652,6 +879,10 @@
       e.preventDefault();
       e.stopImmediatePropagation();
       requestCapture();
+    } else if (e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && e.code === 'KeyA') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      toggleAuto();
     } else if (!e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && e.code === 'KeyX') {
       if (capturedFrames.length) {
         const removed = capturedFrames.pop();
@@ -671,7 +902,8 @@
         height: d.height,
         timestamp: d.timestamp
       });
-      renderTray(`Captured frame at ${d.timestamp} (Press X to undo)`);
+      const prefix = d.source === 'auto' ? 'Auto-captured slide' : 'Captured frame';
+      renderTray(`${prefix} at ${d.timestamp} (Press X to undo)`);
     } else if (d.type === 'REMOVE_LAST_VIMEO_FRAME') {
       if (capturedFrames.length) {
         const removed = capturedFrames.pop();
@@ -687,6 +919,13 @@
     ) {
       const [removed] = capturedFrames.splice(d.index, 1);
       renderTray(`Removed frame #${d.index + 1} (${removed.timestamp})`);
+    } else if (d.type === 'TOGGLE_VIMEO_AUTO') {
+      toggleAuto();
+    } else if (d.type === 'CYCLE_VIMEO_AUTO_SENS') {
+      cycleAutoSens();
+    } else if (d.type === 'VIMEO_AUTO_ERROR') {
+      autoEnabled = false;
+      renderTray(d.message || 'Auto-capture unavailable for this video');
     } else if (d.type === 'DOWNLOAD_VIMEO_PDF') {
       downloadPdf();
     } else if (d.type === 'REQUEST_VIMEO_STATE_SYNC') {

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MedYouMore+",
-  "version": "1.3",
+  "version": "1.4",
   "description": "Background tab playback, Vimeo frame-to-PDF capture, tracker blocker, and VTT transcript exporter for MedUMORE.",
   "permissions": ["activeTab", "scripting", "declarativeNetRequest"],
   "host_permissions": [
