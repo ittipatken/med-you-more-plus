@@ -13,6 +13,8 @@
   };
 
   const SENS_STEPS = [3, 5, 8, 12, 16, 25];
+  const SPEED_STEPS = [1, 2, 3, 4];
+
   const getSensThresholds = (pct) => {
     const p = SENS_STEPS.includes(pct) ? pct : 8;
     const changeRatio = p / 100;
@@ -25,7 +27,7 @@
   };
 
   // =========================================================================
-  // VIMEO IFRAME: Tab Guard + Frame Capture + Auto Slide Detector + FS HUD
+  // VIMEO IFRAME: Tab Guard + Speed Override + Capture + Auto Detector + HUD
   // =========================================================================
   if (!isTop) {
     if (!location.hostname.includes('vimeo.com')) return;
@@ -35,6 +37,11 @@
     let fsFrames = [];
     let fsCollapsed = false;
     let toastTimer = null;
+
+    // Speed override state
+    let playbackSpeed = 1;
+    let applyingSpeed = false;
+    let savedMuteState = null;
 
     // Auto-capture state
     let autoEnabled = false;
@@ -73,6 +80,47 @@
         Array.from(document.querySelectorAll('video')).find((v) => v.videoWidth > 0) ||
         document.querySelector('video')
       );
+    };
+
+    const applySpeedToVideo = (v) => {
+      if (!v) return;
+      try {
+        if (playbackSpeed >= 3) {
+          if (savedMuteState === null) savedMuteState = v.muted;
+          v.muted = true;
+        } else if (savedMuteState !== null) {
+          v.muted = savedMuteState;
+          savedMuteState = null;
+        }
+        if (Math.abs(v.playbackRate - playbackSpeed) > 0.01) {
+          applyingSpeed = true;
+          v.playbackRate = playbackSpeed;
+          applyingSpeed = false;
+        }
+      } catch {
+        applyingSpeed = false;
+      }
+    };
+
+    const enforceSpeedOnEvent = (e) => {
+      if (applyingSpeed || playbackSpeed <= 1) return;
+      const v = e.target;
+      if (v?.tagName === 'VIDEO' && Math.abs(v.playbackRate - playbackSpeed) > 0.01) {
+        applySpeedToVideo(v);
+      }
+    };
+
+    document.addEventListener('ratechange', enforceSpeedOnEvent, true);
+    document.addEventListener('play', enforceSpeedOnEvent, true);
+    document.addEventListener('loadedmetadata', enforceSpeedOnEvent, true);
+
+    const getAutoTimings = () => {
+      const spd = Math.max(1, playbackSpeed);
+      return {
+        pollMs: Math.max(100, Math.round(500 / Math.min(spd, 5))),
+        settleTimeoutMs: Math.max(300, Math.round(2000 / spd)),
+        cooldownMs: Math.max(250, Math.round(1500 / spd))
+      };
     };
 
     const getTimestamp = () => {
@@ -256,6 +304,11 @@
       prevSampleLuma = null;
     };
 
+    const startAutoWatcher = () => {
+      if (autoTimer) clearInterval(autoTimer);
+      autoTimer = setInterval(checkSlideChange, getAutoTimings().pollMs);
+    };
+
     const checkSlideChange = () => {
       if (!autoEnabled) return;
       const v = getActiveVideo();
@@ -276,6 +329,7 @@
       if (!curr || isBlackFrame(curr)) return;
 
       const preset = getSensThresholds(autoSens);
+      const { settleTimeoutMs, cooldownMs } = getAutoTimings();
       const now = performance.now();
 
       if (!lastCapturedLuma) {
@@ -294,9 +348,9 @@
 
         const diffFromPrev = prevSampleLuma ? calcDiffRatio(curr, prevSampleLuma) : 1;
         const settled = diffFromPrev <= preset.settleRatio;
-        const timedOut = now - pendingSince >= 2000;
+        const timedOut = now - pendingSince >= settleTimeoutMs;
 
-        if ((settled || timedOut) && now - lastAutoCapAt >= 1500) {
+        if ((settled || timedOut) && now - lastAutoCapAt >= cooldownMs) {
           if (captureDirect('auto')) {
             lastCapturedLuma = curr;
             lastAutoCapAt = now;
@@ -308,6 +362,14 @@
       }
 
       prevSampleLuma = curr;
+    };
+
+    const setPlaybackSpeed = (speed) => {
+      if (!Number.isFinite(speed) || !SPEED_STEPS.includes(speed)) return;
+      const changed = playbackSpeed !== speed;
+      playbackSpeed = speed;
+      applySpeedToVideo(getActiveVideo());
+      if (changed && autoEnabled) startAutoWatcher();
     };
 
     const setAutoConfig = (enabled, sens) => {
@@ -341,13 +403,13 @@
             return;
           }
         }
-        if (!autoTimer) autoTimer = setInterval(checkSlideChange, 500);
+        startAutoWatcher();
       } else if (!autoEnabled && wasEnabled) {
         stopAutoWatcher();
       }
     };
 
-    // --- Fullscreen HUD with Thumbnail Strip + Auto Controls ---
+    // --- Fullscreen HUD with Thumbnail Strip + Auto + Speed Controls ---
     const ensureFsHud = () => {
       if (fsHud) return fsHud;
 
@@ -357,17 +419,18 @@
         'position:fixed;top:16px;right:16px;z-index:2147483647;display:flex;flex-direction:column;align-items:flex-end;gap:6px;font-family:system-ui,-apple-system,sans-serif;pointer-events:auto;transition:opacity 0.2s ease;opacity:0.45;user-select:none;';
 
       wrap.innerHTML = `
-        <div style="display:flex;flex-direction:column;gap:8px;max-width:440px;background:rgba(24,24,24,0.88);color:#fff;padding:8px 10px;border-radius:10px;border:1px solid rgba(255,255,255,0.16);box-shadow:0 6px 20px rgba(0,0,0,0.5);backdrop-filter:blur(6px);">
+        <div style="display:flex;flex-direction:column;gap:8px;max-width:480px;background:rgba(24,24,24,0.88);color:#fff;padding:8px 10px;border-radius:10px;border:1px solid rgba(255,255,255,0.16);box-shadow:0 6px 20px rgba(0,0,0,0.5);backdrop-filter:blur(6px);">
           <div style="display:flex;align-items:center;gap:5px;flex-wrap:nowrap;">
             <strong id="mym-fs-count" style="font-size:12px;margin-right:auto;white-space:nowrap;">Frames: 0</strong>
             <button id="mym-fs-toggle" type="button" title="Toggle thumbnails" style="display:none;background:transparent;color:#ccc;border:1px solid rgba(255,255,255,0.18);padding:2px 6px;border-radius:5px;cursor:pointer;font-size:11px;line-height:1.2;">▾</button>
+            <button id="mym-fs-speed" type="button" title="Cycle playback speed up to 4x (Shift+R)" style="background:#3a3a3a;color:#ddd;border:1px solid rgba(255,255,255,0.16);padding:4px 6px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;white-space:nowrap;">1x</button>
             <button id="mym-fs-auto" type="button" title="Auto-capture on slide change (Shift+A)" style="background:#3a3a3a;color:#ddd;border:1px solid rgba(255,255,255,0.16);padding:4px 7px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;white-space:nowrap;">Auto: OFF</button>
             <button id="mym-fs-sens" type="button" title="Slide-change threshold (% of pixels changed)" style="background:transparent;color:#bbb;border:1px solid rgba(255,255,255,0.16);padding:4px 6px;border-radius:6px;cursor:pointer;font-size:10px;white-space:nowrap;">8%</button>
             <button id="mym-fs-cap" type="button" style="background:#2d7dd2;color:#fff;border:none;padding:4px 8px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;white-space:nowrap;">+ Cap</button>
             <button id="mym-fs-undo" type="button" style="background:#444;color:#fff;border:none;padding:4px 7px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;opacity:0.5;white-space:nowrap;">Undo</button>
             <button id="mym-fs-pdf" type="button" style="background:#648d2f;color:#fff;border:none;padding:4px 8px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;opacity:0.5;white-space:nowrap;">PDF</button>
           </div>
-          <div id="mym-fs-list" style="display:none;gap:6px;overflow-x:auto;padding-bottom:2px;max-width:418px;"></div>
+          <div id="mym-fs-list" style="display:none;gap:6px;overflow-x:auto;padding-bottom:2px;max-width:458px;"></div>
         </div>
         <div id="mym-fs-toast" style="display:none;background:rgba(20,20,20,0.92);color:#e8f5e9;font-size:12px;padding:5px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.14);box-shadow:0 4px 12px rgba(0,0,0,0.4);"></div>
       `;
@@ -386,6 +449,7 @@
 
       const countEl = wrap.querySelector('#mym-fs-count');
       const toggleBtn = wrap.querySelector('#mym-fs-toggle');
+      const speedBtn = wrap.querySelector('#mym-fs-speed');
       const autoBtn = wrap.querySelector('#mym-fs-auto');
       const sensBtn = wrap.querySelector('#mym-fs-sens');
       const capBtn = wrap.querySelector('#mym-fs-cap');
@@ -399,6 +463,12 @@
         toggleBtn.blur();
         fsCollapsed = !fsCollapsed;
         renderFsThumbnails();
+      });
+
+      speedBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        speedBtn.blur();
+        window.top.postMessage({ type: 'CYCLE_VIMEO_SPEED' }, '*');
       });
 
       autoBtn.addEventListener('click', (e) => {
@@ -431,7 +501,7 @@
         window.top.postMessage({ type: 'DOWNLOAD_VIMEO_PDF' }, '*');
       });
 
-      fsHud = { wrap, countEl, toggleBtn, autoBtn, sensBtn, undoBtn, pdfBtn, listEl, toastEl };
+      fsHud = { wrap, countEl, toggleBtn, speedBtn, autoBtn, sensBtn, undoBtn, pdfBtn, listEl, toastEl };
       return fsHud;
     };
 
@@ -492,6 +562,10 @@
       fsHud.undoBtn.style.opacity = count ? '1' : '0.5';
       fsHud.pdfBtn.style.opacity = count ? '1' : '0.5';
 
+      fsHud.speedBtn.textContent = `${playbackSpeed}x`;
+      fsHud.speedBtn.style.background = playbackSpeed > 1 ? '#7c3aed' : '#3a3a3a';
+      fsHud.speedBtn.style.color = '#fff';
+
       fsHud.autoBtn.textContent = autoEnabled ? 'Auto: ON' : 'Auto: OFF';
       fsHud.autoBtn.style.background = autoEnabled ? '#d97706' : '#3a3a3a';
       fsHud.autoBtn.style.color = '#fff';
@@ -535,6 +609,9 @@
       if (d.type === 'TRIGGER_VIMEO_SCREENSHOT') {
         triggerCapture();
       } else if (d.type === 'VIMEO_STATE_SYNC') {
+        if (Number.isFinite(d.playbackSpeed)) {
+          setPlaybackSpeed(d.playbackSpeed);
+        }
         if (typeof d.autoEnabled === 'boolean' || Number.isFinite(d.autoSens)) {
           setAutoConfig(
             typeof d.autoEnabled === 'boolean' ? d.autoEnabled : autoEnabled,
@@ -555,6 +632,10 @@
         e.preventDefault();
         e.stopImmediatePropagation();
         window.top.postMessage({ type: 'TOGGLE_VIMEO_AUTO' }, '*');
+      } else if (e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && e.code === 'KeyR') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        window.top.postMessage({ type: 'CYCLE_VIMEO_SPEED' }, '*');
       } else if (!e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && e.code === 'KeyX') {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -572,6 +653,7 @@
   const capturedFrames = [];
   let autoEnabled = false;
   let autoSens = 8;
+  let playbackSpeed = 1;
   let ui = null;
 
   const postToVimeoFrames = (payload) => {
@@ -593,6 +675,7 @@
       })),
       autoEnabled,
       autoSens,
+      playbackSpeed,
       toast
     });
   };
@@ -611,6 +694,13 @@
     renderTray(`Auto threshold: ${getSensThresholds(autoSens).label}`);
   };
 
+  const cycleSpeed = () => {
+    const idx = SPEED_STEPS.indexOf(playbackSpeed);
+    playbackSpeed = SPEED_STEPS[(idx + 1) % SPEED_STEPS.length];
+    const extra = playbackSpeed >= 3 ? ' (muted)' : '';
+    renderTray(`Playback speed: ${playbackSpeed}x${extra}`);
+  };
+
   const getPdfFilename = () => {
     const active = document.querySelector('[class*="multiVisualLearning_active"]');
     const numText = active?.querySelector('[class*="multiVisualLearning_lessonNumber"]')?.textContent || '';
@@ -625,8 +715,10 @@
       .replace(/\s+/g, ' ')
       .replace(/[. ]+$/g, '')
       .trim();
+
+    if (ep && safeTitle) return `ep${ep} - ${safeTitle}.pdf`;
     if (safeTitle) return `${safeTitle}.pdf`;
-    if (ep) return `EP${ep}_screenshots.pdf`;
+    if (ep) return `ep${ep}_screenshots.pdf`;
     return 'video_screenshots.pdf';
   };
 
@@ -732,7 +824,7 @@
     const panel = document.createElement('div');
     panel.id = 'medumore-vimeo-pdf-dock';
     panel.style.cssText =
-      'position:fixed;bottom:20px;right:20px;width:366px;background:#1e1e1e;color:#fff;border-radius:12px;box-shadow:0 8px 28px rgba(0,0,0,0.55);font-family:system-ui,-apple-system,sans-serif;z-index:2147483647;padding:12px;display:flex;flex-direction:column;gap:8px;border:1px solid #3a3a3a;user-select:none;touch-action:none;cursor:grab;';
+      'position:fixed;bottom:20px;right:20px;width:386px;background:#1e1e1e;color:#fff;border-radius:12px;box-shadow:0 8px 28px rgba(0,0,0,0.55);font-family:system-ui,-apple-system,sans-serif;z-index:2147483647;padding:12px;display:flex;flex-direction:column;gap:8px;border:1px solid #3a3a3a;user-select:none;touch-action:none;cursor:grab;';
 
     panel.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
@@ -741,12 +833,13 @@
         <button id="mym-cap" style="background:#2d7dd2;color:#fff;border:none;padding:6px 9px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;">+ Capture</button>
         <button id="mym-pdf" style="background:#648d2f;color:#fff;border:none;padding:6px 10px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;opacity:0.5;">Save PDF</button>
       </div>
-      <div style="display:flex;align-items:center;gap:6px;">
-        <button id="mym-auto" title="Auto-capture when slide changes (Shift+A)" style="background:#333;color:#ddd;border:1px solid #555;padding:4px 8px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;">Auto: OFF (Shift+A)</button>
-        <button id="mym-sens" title="Cycle slide-change threshold (% of pixels changed)" style="background:#2a2a2a;color:#bbb;border:1px solid #444;padding:4px 8px;border-radius:6px;cursor:pointer;font-size:11px;">Sens: 8%</button>
-        <span style="margin-left:auto;font-size:10px;color:#888;">Shift+S cap · X undo</span>
+      <div style="display:flex;align-items:center;gap:5px;">
+        <button id="mym-auto" title="Auto-capture when slide changes (Shift+A)" style="background:#333;color:#ddd;border:1px solid #555;padding:4px 7px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;">Auto: OFF</button>
+        <button id="mym-sens" title="Cycle slide-change threshold (% of pixels changed)" style="background:#2a2a2a;color:#bbb;border:1px solid #444;padding:4px 7px;border-radius:6px;cursor:pointer;font-size:11px;">Sens: 8%</button>
+        <button id="mym-speed" title="Cycle playback speed up to 4x (Shift+R)" style="background:#2a2a2a;color:#ddd;border:1px solid #444;padding:4px 7px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;">Speed: 1x</button>
+        <span style="margin-left:auto;font-size:10px;color:#888;white-space:nowrap;">Shift+S/A/R · X</span>
       </div>
-      <div id="mym-status" style="font-size:11px;color:#bbb;">Turn on Auto or press Shift+S to capture frames</div>
+      <div id="mym-status" style="font-size:11px;color:#bbb;">Turn on Auto or press Shift+S to capture · Shift+R speed</div>
       <div id="mym-list" style="display:none;gap:8px;overflow-x:auto;padding-bottom:4px;cursor:default;"></div>
     `;
 
@@ -813,6 +906,7 @@
       count: panel.querySelector('#mym-count'),
       auto: panel.querySelector('#mym-auto'),
       sens: panel.querySelector('#mym-sens'),
+      speed: panel.querySelector('#mym-speed'),
       pdf: panel.querySelector('#mym-pdf'),
       status: panel.querySelector('#mym-status'),
       list: panel.querySelector('#mym-list')
@@ -821,6 +915,7 @@
     panel.querySelector('#mym-cap').onclick = requestCapture;
     ui.auto.onclick = toggleAuto;
     ui.sens.onclick = cycleAutoSens;
+    ui.speed.onclick = cycleSpeed;
     ui.pdf.onclick = downloadPdf;
     syncDockHost();
   };
@@ -833,11 +928,16 @@
     ui.count.textContent = `Captured Frames (${n})`;
     ui.pdf.style.opacity = n ? '1' : '0.5';
 
-    ui.auto.textContent = autoEnabled ? 'Auto: ON (Shift+A)' : 'Auto: OFF (Shift+A)';
+    ui.auto.textContent = autoEnabled ? 'Auto: ON' : 'Auto: OFF';
     ui.auto.style.background = autoEnabled ? '#d97706' : '#333';
     ui.auto.style.color = '#fff';
     ui.auto.style.borderColor = autoEnabled ? '#f59e0b' : '#555';
     ui.sens.textContent = `Sens: ${getSensThresholds(autoSens).label}`;
+
+    ui.speed.textContent = `Speed: ${playbackSpeed}x`;
+    ui.speed.style.background = playbackSpeed > 1 ? '#7c3aed' : '#2a2a2a';
+    ui.speed.style.color = '#fff';
+    ui.speed.style.borderColor = playbackSpeed > 1 ? '#8b5cf6' : '#444';
 
     if (msg) ui.status.textContent = msg;
     broadcastState(msg);
@@ -897,6 +997,10 @@
       e.preventDefault();
       e.stopImmediatePropagation();
       toggleAuto();
+    } else if (e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && e.code === 'KeyR') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      cycleSpeed();
     } else if (!e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && e.code === 'KeyX') {
       if (capturedFrames.length) {
         const removed = capturedFrames.pop();
@@ -937,6 +1041,8 @@
       toggleAuto();
     } else if (d.type === 'CYCLE_VIMEO_AUTO_SENS') {
       cycleAutoSens();
+    } else if (d.type === 'CYCLE_VIMEO_SPEED') {
+      cycleSpeed();
     } else if (d.type === 'VIMEO_AUTO_ERROR') {
       autoEnabled = false;
       renderTray(d.message || 'Auto-capture unavailable for this video');
