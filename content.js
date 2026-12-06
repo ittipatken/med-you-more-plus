@@ -419,7 +419,7 @@
         'position:fixed;top:16px;right:16px;z-index:2147483647;display:flex;flex-direction:column;align-items:flex-end;gap:6px;font-family:system-ui,-apple-system,sans-serif;pointer-events:auto;transition:opacity 0.2s ease;opacity:0.45;user-select:none;';
 
       wrap.innerHTML = `
-        <div style="display:flex;flex-direction:column;gap:8px;max-width:480px;background:rgba(24,24,24,0.88);color:#fff;padding:8px 10px;border-radius:10px;border:1px solid rgba(255,255,255,0.16);box-shadow:0 6px 20px rgba(0,0,0,0.5);backdrop-filter:blur(6px);">
+        <div style="display:flex;flex-direction:column;gap:8px;max-width:540px;background:rgba(24,24,24,0.88);color:#fff;padding:8px 10px;border-radius:10px;border:1px solid rgba(255,255,255,0.16);box-shadow:0 6px 20px rgba(0,0,0,0.5);backdrop-filter:blur(6px);">
           <div style="display:flex;align-items:center;gap:5px;flex-wrap:nowrap;">
             <strong id="mym-fs-count" style="font-size:12px;margin-right:auto;white-space:nowrap;">Frames: 0</strong>
             <button id="mym-fs-toggle" type="button" title="Toggle thumbnails" style="display:none;background:transparent;color:#ccc;border:1px solid rgba(255,255,255,0.18);padding:2px 6px;border-radius:5px;cursor:pointer;font-size:11px;line-height:1.2;">▾</button>
@@ -428,9 +428,10 @@
             <button id="mym-fs-sens" type="button" title="Slide-change threshold (% of pixels changed)" style="background:transparent;color:#bbb;border:1px solid rgba(255,255,255,0.16);padding:4px 6px;border-radius:6px;cursor:pointer;font-size:10px;white-space:nowrap;">12%</button>
             <button id="mym-fs-cap" type="button" style="background:#2d7dd2;color:#fff;border:none;padding:4px 8px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;white-space:nowrap;">+ Cap</button>
             <button id="mym-fs-undo" type="button" style="background:#444;color:#fff;border:none;padding:4px 7px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;opacity:0.5;white-space:nowrap;">Undo</button>
+            <button id="mym-fs-clear" type="button" title="Clear all captured frames" style="background:#7f1d1d;color:#fff;border:none;padding:4px 7px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;opacity:0.5;white-space:nowrap;">Clr</button>
             <button id="mym-fs-pdf" type="button" style="background:#648d2f;color:#fff;border:none;padding:4px 8px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;opacity:0.5;white-space:nowrap;">PDF</button>
           </div>
-          <div id="mym-fs-list" style="display:none;gap:6px;overflow-x:auto;padding-bottom:2px;max-width:458px;"></div>
+          <div id="mym-fs-list" style="display:none;gap:6px;overflow-x:auto;padding-bottom:2px;max-width:518px;"></div>
         </div>
         <div id="mym-fs-toast" style="display:none;background:rgba(20,20,20,0.92);color:#e8f5e9;font-size:12px;padding:5px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.14);box-shadow:0 4px 12px rgba(0,0,0,0.4);"></div>
       `;
@@ -454,6 +455,7 @@
       const sensBtn = wrap.querySelector('#mym-fs-sens');
       const capBtn = wrap.querySelector('#mym-fs-cap');
       const undoBtn = wrap.querySelector('#mym-fs-undo');
+      const clearBtn = wrap.querySelector('#mym-fs-clear');
       const pdfBtn = wrap.querySelector('#mym-fs-pdf');
       const listEl = wrap.querySelector('#mym-fs-list');
       const toastEl = wrap.querySelector('#mym-fs-toast');
@@ -495,13 +497,19 @@
         window.top.postMessage({ type: 'REMOVE_LAST_VIMEO_FRAME' }, '*');
       });
 
+      clearBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        clearBtn.blur();
+        window.top.postMessage({ type: 'CLEAR_VIMEO_FRAMES' }, '*');
+      });
+
       pdfBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         pdfBtn.blur();
         window.top.postMessage({ type: 'DOWNLOAD_VIMEO_PDF' }, '*');
       });
 
-      fsHud = { wrap, countEl, toggleBtn, speedBtn, autoBtn, sensBtn, undoBtn, pdfBtn, listEl, toastEl };
+      fsHud = { wrap, countEl, toggleBtn, speedBtn, autoBtn, sensBtn, undoBtn, clearBtn, pdfBtn, listEl, toastEl };
       return fsHud;
     };
 
@@ -560,6 +568,7 @@
       const count = fsFrames.length;
       fsHud.countEl.textContent = `Frames: ${count}`;
       fsHud.undoBtn.style.opacity = count ? '1' : '0.5';
+      fsHud.clearBtn.style.opacity = count ? '1' : '0.5';
       fsHud.pdfBtn.style.opacity = count ? '1' : '0.5';
 
       fsHud.speedBtn.textContent = `${playbackSpeed}x`;
@@ -608,6 +617,10 @@
       if (!d) return;
       if (d.type === 'TRIGGER_VIMEO_SCREENSHOT') {
         triggerCapture();
+      } else if (d.type === 'VIMEO_FRAMES_CLEARED') {
+        lastCapturedLuma = null;
+        pendingSince = 0;
+        updateFsHud([], d.toast);
       } else if (d.type === 'VIMEO_STATE_SYNC') {
         if (Number.isFinite(d.playbackSpeed)) {
           setPlaybackSpeed(d.playbackSpeed);
@@ -678,6 +691,25 @@
       playbackSpeed,
       toast
     });
+  };
+
+  const clearAllFrames = () => {
+    if (!capturedFrames.length) {
+      renderTray('No frames to clear');
+      return;
+    }
+    let text;
+    if (confirm("Clear all captured frames?") == true) {
+      text = "Confirmed";
+      const count = capturedFrames.length;
+      capturedFrames.length = 0;
+      const msg = `Cleared ${count} frame${count === 1 ? '' : 's'} (${text})`;
+      renderTray(msg);
+      postToVimeoFrames({ type: 'VIMEO_FRAMES_CLEARED', toast: msg });
+    } else {
+      text = "Canceled";
+      renderTray(text);
+    }
   };
 
   const toggleAuto = () => {
@@ -823,12 +855,13 @@
     const panel = document.createElement('div');
     panel.id = 'medumore-vimeo-pdf-dock';
     panel.style.cssText =
-      'position:fixed;bottom:20px;right:20px;width:386px;background:#1e1e1e;color:#fff;border-radius:12px;box-shadow:0 8px 28px rgba(0,0,0,0.55);font-family:system-ui,-apple-system,sans-serif;z-index:2147483647;padding:12px;display:flex;flex-direction:column;gap:8px;border:1px solid #3a3a3a;user-select:none;touch-action:none;cursor:grab;';
+      'position:fixed;bottom:20px;right:20px;width:396px;background:#1e1e1e;color:#fff;border-radius:12px;box-shadow:0 8px 28px rgba(0,0,0,0.55);font-family:system-ui,-apple-system,sans-serif;z-index:2147483647;padding:12px;display:flex;flex-direction:column;gap:8px;border:1px solid #3a3a3a;user-select:none;touch-action:none;cursor:grab;';
 
     panel.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:5px;">
         <span style="color:#777;font-size:13px;line-height:1;" title="Drag to move">⋮⋮</span>
         <strong id="mym-count" style="font-size:13px;flex:1;">Captured Frames (0)</strong>
+        <button id="mym-clear" title="Clear all captured frames" style="background:#7f1d1d;color:#fff;border:none;padding:6px 8px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;opacity:0.5;">Clear</button>
         <button id="mym-cap" style="background:#2d7dd2;color:#fff;border:none;padding:6px 9px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;">+ Capture</button>
         <button id="mym-pdf" style="background:#648d2f;color:#fff;border:none;padding:6px 10px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;opacity:0.5;">Save PDF</button>
       </div>
@@ -903,6 +936,7 @@
     ui = {
       panel,
       count: panel.querySelector('#mym-count'),
+      clear: panel.querySelector('#mym-clear'),
       auto: panel.querySelector('#mym-auto'),
       sens: panel.querySelector('#mym-sens'),
       speed: panel.querySelector('#mym-speed'),
@@ -911,6 +945,7 @@
       list: panel.querySelector('#mym-list')
     };
 
+    ui.clear.onclick = clearAllFrames;
     panel.querySelector('#mym-cap').onclick = requestCapture;
     ui.auto.onclick = toggleAuto;
     ui.sens.onclick = cycleAutoSens;
@@ -925,6 +960,7 @@
 
     const n = capturedFrames.length;
     ui.count.textContent = `Captured Frames (${n})`;
+    ui.clear.style.opacity = n ? '1' : '0.5';
     ui.pdf.style.opacity = n ? '1' : '0.5';
 
     ui.auto.textContent = autoEnabled ? 'Auto: ON' : 'Auto: OFF';
@@ -1021,6 +1057,8 @@
       });
       const prefix = d.source === 'auto' ? 'Auto-captured slide' : 'Captured frame';
       renderTray(`${prefix} at ${d.timestamp} (Press X to undo)`);
+    } else if (d.type === 'CLEAR_VIMEO_FRAMES') {
+      clearAllFrames();
     } else if (d.type === 'REMOVE_LAST_VIMEO_FRAME') {
       if (capturedFrames.length) {
         const removed = capturedFrames.pop();
