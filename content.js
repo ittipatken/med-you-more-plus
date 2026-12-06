@@ -12,6 +12,8 @@
     return tag === 'INPUT' || tag === 'TEXTAREA' || Boolean(el?.isContentEditable);
   };
 
+  const AUTO_START_SEC = 15;
+  const MAX_START_SEEK_ATTEMPTS = 12;
   const SENS_STEPS = [3, 5, 8, 12, 16, 25];
   const SPEED_STEPS = [1, 2, 3, 4, 6, 8, 16];
 
@@ -57,6 +59,12 @@
     let lastAutoCapAt = 0;
     let autoHoldUntil = 0;
     let lastVideoSrc = '';
+    let lastVideoEl = null;
+    let needStartReset = false;
+    let waitingForStartSeek = false;
+    let startSeekToken = 0;
+    let startSeekTimer = null;
+    let startSeekAttempts = 0;
 
     const SAMPLE_W = 80;
     const SAMPLE_H = 45;
@@ -87,6 +95,12 @@
         document.querySelector('video')
       );
     };
+
+    const initVideo = getActiveVideo();
+    if (initVideo) {
+      lastVideoEl = initVideo;
+      lastVideoSrc = initVideo.currentSrc || initVideo.src || '';
+    }
 
     const getBufferedAheadSec = (v) => {
       if (!v || !v.buffered || !v.buffered.length) return 0;
@@ -210,6 +224,15 @@
       if (fsHud) updateFsHud(fsFrames);
       window.top.postMessage({ type: 'VIMEO_EFFECTIVE_SPEED', effectiveSpeed: 1 }, '*');
     }, true);
+
+    document.addEventListener('emptied', (e) => {
+      if (e.target?.tagName === 'VIDEO' && autoEnabled) {
+        cancelPendingStartSeek();
+        needStartReset = true;
+        startSeekAttempts = 0;
+      }
+    }, true);
+
     document.addEventListener('loadedmetadata', (e) => {
       const v = e.target;
       if (v?.tagName !== 'VIDEO') return;
@@ -217,16 +240,34 @@
       effectiveSpeed = playbackSpeed;
       enforceSpeedOnEvent(e);
       const src = v.currentSrc || v.src || '';
-      if (src && lastVideoSrc && src !== lastVideoSrc) {
+      const isNewVideo = Boolean(
+        (lastVideoEl && v !== lastVideoEl) ||
+        (src && lastVideoSrc && src !== lastVideoSrc)
+      );
+      if (isNewVideo) {
         window.top.postMessage({ type: 'VIMEO_VIDEO_CHANGED' }, '*');
       }
+      lastVideoEl = v;
       if (src) lastVideoSrc = src;
       lastCapturedLuma = null;
       prevSampleLuma = null;
       pendingSince = 0;
       autoHoldUntil = 0;
+      if (autoEnabled && (needStartReset || isNewVideo)) {
+        scheduleStartReset(v);
+      }
       window.top.postMessage({ type: 'REQUEST_VIMEO_STATE_SYNC' }, '*');
     }, true);
+
+    const retryStartSeekOnMediaEvent = (e) => {
+      const v = e.target;
+      if (v?.tagName === 'VIDEO' && autoEnabled && needStartReset) {
+        seekToAutoStart(v);
+      }
+    };
+    document.addEventListener('loadeddata', retryStartSeekOnMediaEvent, true);
+    document.addEventListener('canplay', retryStartSeekOnMediaEvent, true);
+    document.addEventListener('playing', retryStartSeekOnMediaEvent, true);
 
     document.addEventListener('ended', (e) => {
       if (e.target?.tagName === 'VIDEO') {
@@ -415,7 +456,19 @@
     };
 
     // --- Auto Slide Change Watcher ---
+    const cancelPendingStartSeek = () => {
+      startSeekToken++;
+      waitingForStartSeek = false;
+      if (startSeekTimer) {
+        clearTimeout(startSeekTimer);
+        startSeekTimer = null;
+      }
+    };
+
     const stopAutoWatcher = () => {
+      cancelPendingStartSeek();
+      needStartReset = false;
+      startSeekAttempts = 0;
       if (autoTimer) {
         clearInterval(autoTimer);
         autoTimer = null;
@@ -429,10 +482,143 @@
       autoTimer = setInterval(checkSlideChange, getAutoTimings().pollMs);
     };
 
+    const captureInitialAutoFrame = (v) => {
+      if (!autoEnabled || !v?.videoWidth || v.readyState < 2 || v.ended || performance.now() < autoHoldUntil) {
+        return true;
+      }
+      try {
+        const curr = sampleVideoLuma(v);
+        const preset = getSensThresholds(autoSens);
+        if (curr && !isBlackFrame(curr)) {
+          if (!lastCapturedLuma || calcDiffRatio(curr, lastCapturedLuma) >= preset.changeRatio) {
+            if (captureDirect('auto')) {
+              lastCapturedLuma = curr;
+              lastAutoCapAt = performance.now();
+            }
+          }
+          prevSampleLuma = curr;
+        }
+        return true;
+      } catch {
+        stopAutoWatcher();
+        autoEnabled = false;
+        window.top.postMessage({
+          type: 'VIMEO_AUTO_ERROR',
+          message: 'Auto-capture blocked by video CORS restriction'
+        }, '*');
+        return false;
+      }
+    };
+
+    const isSeekableTo = (v, targetTime) => {
+      if (!v || v.readyState < 2 || !Number.isFinite(v.duration) || v.duration <= 0) return false;
+      if (!v.seekable || !v.seekable.length) return false;
+      const maxSeekable = v.seekable.end(v.seekable.length - 1);
+      return maxSeekable >= Math.min(targetTime, Math.max(0, v.duration - 0.5));
+    };
+
+    const scheduleStartReset = (v) => {
+      if (!autoEnabled) return;
+      cancelPendingStartSeek();
+      needStartReset = true;
+      startSeekAttempts = 0;
+      startAutoWatcher();
+      if (v) seekToAutoStart(v);
+    };
+
+    const seekToAutoStart = (v) => {
+      if (!autoEnabled || !needStartReset || !v || v.ended) return;
+      if (waitingForStartSeek && v.seeking) return;
+      if (!Number.isFinite(v.duration) || v.duration <= 0) return;
+
+      const targetTime = Math.min(AUTO_START_SEC, Math.max(0, v.duration - 0.5));
+      if (!isSeekableTo(v, targetTime)) return;
+
+      const isAtTarget = () => Math.abs((v.currentTime || 0) - targetTime) < 1.5;
+
+      const completeReset = () => {
+        cancelPendingStartSeek();
+        needStartReset = false;
+        startSeekAttempts = 0;
+        lastCapturedLuma = null;
+        prevSampleLuma = null;
+        pendingSince = 0;
+        if (captureInitialAutoFrame(v)) {
+          startAutoWatcher();
+        }
+      };
+
+      if (isAtTarget()) {
+        if (!v.paused) completeReset();
+        return;
+      }
+
+      if (startSeekAttempts >= MAX_START_SEEK_ATTEMPTS) {
+        completeReset();
+        return;
+      }
+
+      cancelPendingStartSeek();
+      const token = startSeekToken;
+      startSeekAttempts++;
+      waitingForStartSeek = true;
+
+      const handleSeekResult = () => {
+        if (token !== startSeekToken || !autoEnabled) return;
+        v.removeEventListener('seeked', onSeeked);
+        if (startSeekTimer) {
+          clearTimeout(startSeekTimer);
+          startSeekTimer = null;
+        }
+        waitingForStartSeek = false;
+
+        if (isAtTarget()) {
+          if (!v.paused) {
+            startSeekTimer = setTimeout(() => {
+              if (token !== startSeekToken || !autoEnabled) return;
+              startSeekTimer = null;
+              const maxDrift = Math.max(2, (v.playbackRate || 1) * 0.6 + 1);
+              const stayedAtTarget =
+                (v.currentTime || 0) >= targetTime - 1 &&
+                (v.currentTime || 0) <= targetTime + maxDrift;
+              if (stayedAtTarget) {
+                completeReset();
+              } else {
+                seekToAutoStart(v);
+              }
+            }, 350);
+          }
+        } else if (startSeekAttempts < MAX_START_SEEK_ATTEMPTS) {
+          startSeekTimer = setTimeout(() => {
+            if (token !== startSeekToken || !autoEnabled) return;
+            startSeekTimer = null;
+            seekToAutoStart(v);
+          }, 350);
+        } else {
+          completeReset();
+        }
+      };
+
+      const onSeeked = () => handleSeekResult();
+
+      v.addEventListener('seeked', onSeeked, { once: true });
+      startSeekTimer = setTimeout(handleSeekResult, 1500);
+      try {
+        v.currentTime = targetTime;
+      } catch {
+        handleSeekResult();
+      }
+    };
+
     const checkSlideChange = () => {
-      if (!autoEnabled || performance.now() < autoHoldUntil) return;
+      if (!autoEnabled || waitingForStartSeek || performance.now() < autoHoldUntil) return;
       const v = getActiveVideo();
-      if (!v || !v.videoWidth || v.paused || v.ended || v.readyState < 2) return;
+      if (!v || v.ended) return;
+      if (needStartReset) {
+        seekToAutoStart(v);
+        return;
+      }
+      if (!v.videoWidth || v.paused || v.readyState < 2) return;
 
       let curr;
       try {
@@ -512,32 +698,10 @@
       if (Number.isFinite(sens) && SENS_STEPS.includes(sens)) autoSens = sens;
 
       if (autoEnabled && !wasEnabled) {
+        lastCapturedLuma = null;
         pendingSince = 0;
         prevSampleLuma = null;
-        const v = getActiveVideo();
-        if (v?.videoWidth && v.readyState >= 2 && !v.ended && performance.now() >= autoHoldUntil) {
-          try {
-            const curr = sampleVideoLuma(v);
-            const preset = getSensThresholds(autoSens);
-            if (curr && !isBlackFrame(curr)) {
-              if (!lastCapturedLuma || calcDiffRatio(curr, lastCapturedLuma) >= preset.changeRatio) {
-                if (captureDirect('auto')) {
-                  lastCapturedLuma = curr;
-                  lastAutoCapAt = performance.now();
-                }
-              }
-              prevSampleLuma = curr;
-            }
-          } catch {
-            autoEnabled = false;
-            window.top.postMessage({
-              type: 'VIMEO_AUTO_ERROR',
-              message: 'Auto-capture blocked by video CORS restriction'
-            }, '*');
-            return;
-          }
-        }
-        startAutoWatcher();
+        scheduleStartReset(getActiveVideo());
       } else if (!autoEnabled && wasEnabled) {
         stopAutoWatcher();
       }
@@ -765,6 +929,8 @@
       if (!d) return;
       if (d.type === 'TRIGGER_VIMEO_SCREENSHOT') {
         triggerCapture();
+      } else if (d.type === 'VIMEO_RESET_START') {
+        if (autoEnabled) scheduleStartReset(getActiveVideo());
       } else if (d.type === 'VIMEO_FRAMES_CLEARED') {
         lastCapturedLuma = null;
         prevSampleLuma = null;
@@ -936,7 +1102,7 @@
     autoEnabled = !autoEnabled;
     saveAutoState();
     const msg = autoEnabled
-      ? `Auto-capture ON (${getSensThresholds(autoSens).label} · auto-PDF per video)`
+      ? `Auto-capture ON (start at ${AUTO_START_SEC}s · ${getSensThresholds(autoSens).label} · auto-PDF per video)`
       : 'Auto-capture OFF';
     renderTray(msg);
   };
@@ -1070,6 +1236,9 @@
       const pauseMs = lessonChanged && !vimeoChanged ? 1500 : 0;
       autoSaveAndAdvance(pauseMs);
       broadcastState();
+      if (vimeoChanged) {
+        postToVimeoFrames({ type: 'VIMEO_RESET_START' });
+      }
     }
 
     if (meta.lessonKey) lastLessonKey = meta.lessonKey;
@@ -1394,6 +1563,6 @@
   ensureUI();
   checkVideoChange();
   if (autoEnabled || playbackSpeed > 1 || autoSens !== 12 || !bufSpeedEnabled) {
-    renderTray(autoEnabled ? 'Auto-capture active (auto-PDF per video)' : undefined);
+    renderTray(autoEnabled ? `Auto-capture active (start at ${AUTO_START_SEC}s · auto-PDF per video)` : undefined);
   }
 })();
