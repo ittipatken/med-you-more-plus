@@ -716,7 +716,6 @@
       .replace(/[. ]+$/g, '')
       .trim();
 
-    if (ep && safeTitle) return `ep${ep} - ${safeTitle}.pdf`;
     if (safeTitle) return `${safeTitle}.pdf`;
     if (ep) return `ep${ep}_screenshots.pdf`;
     return 'video_screenshots.pdf';
