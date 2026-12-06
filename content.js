@@ -425,7 +425,7 @@
             <button id="mym-fs-toggle" type="button" title="Toggle thumbnails" style="display:none;background:transparent;color:#ccc;border:1px solid rgba(255,255,255,0.18);padding:2px 6px;border-radius:5px;cursor:pointer;font-size:11px;line-height:1.2;">▾</button>
             <button id="mym-fs-speed" type="button" title="Cycle playback speed up to 4x (Shift+R)" style="background:#3a3a3a;color:#ddd;border:1px solid rgba(255,255,255,0.16);padding:4px 6px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;white-space:nowrap;">1x</button>
             <button id="mym-fs-auto" type="button" title="Auto-capture on slide change (Shift+A)" style="background:#3a3a3a;color:#ddd;border:1px solid rgba(255,255,255,0.16);padding:4px 7px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;white-space:nowrap;">Auto: OFF</button>
-            <button id="mym-fs-sens" type="button" title="Slide-change threshold (% of pixels changed)" style="background:transparent;color:#bbb;border:1px solid rgba(255,255,255,0.16);padding:4px 6px;border-radius:6px;cursor:pointer;font-size:10px;white-space:nowrap;">8%</button>
+            <button id="mym-fs-sens" type="button" title="Slide-change threshold (% of pixels changed)" style="background:transparent;color:#bbb;border:1px solid rgba(255,255,255,0.16);padding:4px 6px;border-radius:6px;cursor:pointer;font-size:10px;white-space:nowrap;">12%</button>
             <button id="mym-fs-cap" type="button" style="background:#2d7dd2;color:#fff;border:none;padding:4px 8px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;white-space:nowrap;">+ Cap</button>
             <button id="mym-fs-undo" type="button" style="background:#444;color:#fff;border:none;padding:4px 7px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;opacity:0.5;white-space:nowrap;">Undo</button>
             <button id="mym-fs-pdf" type="button" style="background:#648d2f;color:#fff;border:none;padding:4px 8px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;opacity:0.5;white-space:nowrap;">PDF</button>
@@ -652,7 +652,7 @@
   const POS_KEY = 'medumore-dock-pos';
   const capturedFrames = [];
   let autoEnabled = false;
-  let autoSens = 8;
+  let autoSens = 12;
   let playbackSpeed = 1;
   let ui = null;
 
@@ -835,7 +835,7 @@
       </div>
       <div style="display:flex;align-items:center;gap:5px;">
         <button id="mym-auto" title="Auto-capture when slide changes (Shift+A)" style="background:#333;color:#ddd;border:1px solid #555;padding:4px 7px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;">Auto: OFF</button>
-        <button id="mym-sens" title="Cycle slide-change threshold (% of pixels changed)" style="background:#2a2a2a;color:#bbb;border:1px solid #444;padding:4px 7px;border-radius:6px;cursor:pointer;font-size:11px;">Sens: 8%</button>
+        <button id="mym-sens" title="Cycle slide-change threshold (% of pixels changed)" style="background:#2a2a2a;color:#bbb;border:1px solid #444;padding:4px 7px;border-radius:6px;cursor:pointer;font-size:11px;">Sens: 12%</button>
         <button id="mym-speed" title="Cycle playback speed up to 4x (Shift+R)" style="background:#2a2a2a;color:#ddd;border:1px solid #444;padding:4px 7px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11px;">Speed: 1x</button>
         <span style="margin-left:auto;font-size:10px;color:#888;white-space:nowrap;">Shift+S/A/R · X</span>
       </div>
